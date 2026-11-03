@@ -19,6 +19,10 @@ import math
 import inspect
 from typing import Dict, Any, List, Optional, Tuple
 
+import time
+
+import perf_metrics
+
 # Candidate paths for the exported LoRA adapter
 CANDIDATE_ADAPTER_PATHS = [
     "fine_tuned_adapter",
@@ -437,6 +441,29 @@ def _validate_local_question(
     return question
 
 
+def _failure_label(err: Optional[str]) -> str:
+    """Map a generation/validation error to a coarse, text-free label for timing reports."""
+    msg = str(err or "").lower()
+    if msg.startswith("local_"):
+        return msg.split(":", 1)[0].strip().upper()
+    for needle, label in (
+        ("duplicate", "duplicate"),
+        ("question_type must be", "wrong_question_type"),
+        ("missing required field", "missing_field"),
+        ("placeholder", "placeholder"),
+        ("too short", "too_short"),
+        ("options must", "mcq_options_invalid"),
+        ("distinct", "mcq_options_duplicate"),
+        ("correct_answer", "answer_invalid"),
+        ("domain mismatch", "domain_mismatch"),
+        ("ungrounded", "ungrounded_answer"),
+        ("shape mismatch", "batch_shape_mismatch"),
+    ):
+        if needle in msg:
+            return label
+    return "other"
+
+
 # ---------------------------------------------------------------------------
 # Token decoding
 # ---------------------------------------------------------------------------
@@ -643,7 +670,17 @@ def _load_model_and_tokenizer(
     if device == "cpu":
         model.to("cpu")
 
+    perf_metrics.mark_model_loaded()
+    perf_metrics.set_meta(model_cold_load=True)
     return model, tokenizer
+
+
+def _observer_kwargs(timer) -> Dict[str, Any]:
+    """Extra generate() kwargs for the timing observer; empty when not recording."""
+    if timer is None:
+        return {}
+    from transformers import LogitsProcessorList
+    return {"logits_processor": LogitsProcessorList([timer])}
 
 
 def load_cached_peft_model(
@@ -741,29 +778,32 @@ def generate_single_question_local(
     """
     import torch
 
-    system_prompt, user_prompt = _question_prompt(
-        context, topic, qtype, difficulty, bloom_level, correction=correction
-    )
+    with perf_metrics.stage("prompt_construction"):
+        system_prompt, user_prompt = _question_prompt(
+            context, topic, qtype, difficulty, bloom_level, correction=correction
+        )
 
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user",   "content": user_prompt},
-    ]
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user",   "content": user_prompt},
+        ]
 
     try:
-        formatted_prompt = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-        inputs = tokenizer(
-            formatted_prompt,
-            return_tensors="pt",
-            truncation=True,
-            max_length=LOCAL_MAX_INPUT_TOKENS,
-        )
-        device = _model_input_device(model)
-        inputs = {k: v.to(device) for k, v in inputs.items()}
+        with perf_metrics.stage("prompt_construction"):
+            formatted_prompt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        with perf_metrics.stage("tokenization"):
+            inputs = tokenizer(
+                formatted_prompt,
+                return_tensors="pt",
+                truncation=True,
+                max_length=LOCAL_MAX_INPUT_TOKENS,
+            )
+            device = _model_input_device(model)
+            inputs = {k: v.to(device) for k, v in inputs.items()}
 
         effective_max_new = get_type_max_new_tokens(qtype, max_new_tokens)
 
@@ -775,6 +815,7 @@ def generate_single_question_local(
 
         pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id
 
+        timer = perf_metrics.generation_timer()
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
@@ -784,28 +825,31 @@ def generate_single_question_local(
                 pad_token_id=pad_id,
                 eos_token_id=eos_ids,
                 use_cache=True,
+                **_observer_kwargs(timer),
+            )
+        perf_metrics.finish_generation_timer(timer, batch_size=1)
+
+        with perf_metrics.stage("parsing"):
+            raw_text, meta = _decode_generated_text(
+                outputs,
+                inputs["input_ids"].shape[1],
+                tokenizer,
+                effective_max_new,
             )
 
-        raw_text, meta = _decode_generated_text(
-            outputs,
-            inputs["input_ids"].shape[1],
-            tokenizer,
-            effective_max_new,
-        )
+            if meta["empty"]:
+                return None, "LOCAL_EMPTY_OUTPUT: Model produced an empty response."
 
-        if meta["empty"]:
-            return None, "LOCAL_EMPTY_OUTPUT: Model produced an empty response."
+            cleaned_json = clean_local_json_text(raw_text)
+            if not cleaned_json:
+                return None, f"LOCAL_NO_JSON: No JSON object found in model output. Raw: {raw_text[:200]!r}"
 
-        cleaned_json = clean_local_json_text(raw_text)
-        if not cleaned_json:
-            return None, f"LOCAL_NO_JSON: No JSON object found in model output. Raw: {raw_text[:200]!r}"
+            try:
+                parsed = json.loads(cleaned_json)
+            except json.JSONDecodeError as jde:
+                return None, f"LOCAL_INVALID_JSON: {jde}. Raw: {cleaned_json[:200]!r}"
 
-        try:
-            parsed = json.loads(cleaned_json)
-        except json.JSONDecodeError as jde:
-            return None, f"LOCAL_INVALID_JSON: {jde}. Raw: {cleaned_json[:200]!r}"
-
-        return parsed, None
+            return parsed, None
 
     except RuntimeError as exc:
         if _is_cuda_oom(exc):
@@ -844,21 +888,22 @@ def generate_questions_local_parallel(
     import torch
 
     prompts = []
-    for spec in items_specs:
-        sys_p, usr_p = _question_prompt(
-            context=spec["context"],
-            topic=spec["topic"],
-            qtype=spec["qtype"],
-            difficulty=spec["difficulty"],
-            bloom_level=spec["bloom_level"],
-            correction=spec.get("correction"),
-        )
-        formatted = tokenizer.apply_chat_template(
-            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-        prompts.append(formatted)
+    with perf_metrics.stage("prompt_construction"):
+        for spec in items_specs:
+            sys_p, usr_p = _question_prompt(
+                context=spec["context"],
+                topic=spec["topic"],
+                qtype=spec["qtype"],
+                difficulty=spec["difficulty"],
+                bloom_level=spec["bloom_level"],
+                correction=spec.get("correction"),
+            )
+            formatted = tokenizer.apply_chat_template(
+                [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            prompts.append(formatted)
 
     batch_max_new = max(get_type_max_new_tokens(spec["qtype"]) for spec in items_specs)
 
@@ -870,21 +915,23 @@ def generate_questions_local_parallel(
         pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id
         tokenizer.pad_token_id = pad_id
 
-        inputs = tokenizer(
-            prompts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=LOCAL_MAX_INPUT_TOKENS,
-        )
-        device = _model_input_device(model)
-        inputs = {k: v.to(device) for k, v in inputs.items()}
+        with perf_metrics.stage("tokenization"):
+            inputs = tokenizer(
+                prompts,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=LOCAL_MAX_INPUT_TOKENS,
+            )
+            device = _model_input_device(model)
+            inputs = {k: v.to(device) for k, v in inputs.items()}
 
         im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
         eos_ids = [tokenizer.eos_token_id]
         if im_end_id and im_end_id != tokenizer.eos_token_id and isinstance(im_end_id, int):
             eos_ids.append(im_end_id)
 
+        timer = perf_metrics.generation_timer()
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
@@ -894,7 +941,9 @@ def generate_questions_local_parallel(
                 pad_token_id=pad_id,
                 eos_token_id=eos_ids,
                 use_cache=True,
+                **_observer_kwargs(timer),
             )
+        perf_metrics.finish_generation_timer(timer, batch_size=len(items_specs))
 
         if outputs is None or len(outputs) != len(items_specs):
             # Shape mismatch (e.g. mocked generator in test), return error to trigger fallback
@@ -902,21 +951,22 @@ def generate_questions_local_parallel(
 
         input_len = inputs["input_ids"].shape[1]
         results = []
-        for i in range(len(items_specs)):
-            gen_tokens = outputs[i][input_len:]
-            text = tokenizer.decode(gen_tokens, skip_special_tokens=True).strip()
-            if not text:
-                results.append((None, "LOCAL_EMPTY_OUTPUT: Model produced an empty response."))
-                continue
-            cleaned_json = clean_local_json_text(text)
-            if not cleaned_json:
-                results.append((None, f"LOCAL_NO_JSON: No JSON object found in output. Raw: {text[:150]!r}"))
-                continue
-            try:
-                parsed = json.loads(cleaned_json)
-                results.append((parsed, None))
-            except json.JSONDecodeError as jde:
-                results.append((None, f"LOCAL_INVALID_JSON: {jde}. Raw: {cleaned_json[:150]!r}"))
+        with perf_metrics.stage("parsing"):
+            for i in range(len(items_specs)):
+                gen_tokens = outputs[i][input_len:]
+                text = tokenizer.decode(gen_tokens, skip_special_tokens=True).strip()
+                if not text:
+                    results.append((None, "LOCAL_EMPTY_OUTPUT: Model produced an empty response."))
+                    continue
+                cleaned_json = clean_local_json_text(text)
+                if not cleaned_json:
+                    results.append((None, f"LOCAL_NO_JSON: No JSON object found in output. Raw: {text[:150]!r}"))
+                    continue
+                try:
+                    parsed = json.loads(cleaned_json)
+                    results.append((parsed, None))
+                except json.JSONDecodeError as jde:
+                    results.append((None, f"LOCAL_INVALID_JSON: {jde}. Raw: {cleaned_json[:150]!r}"))
         return results
 
     except RuntimeError as exc:
@@ -1110,10 +1160,11 @@ def generate_quiz_local(
         return None, "LOCAL_INVALID_REQUEST: At least one question type is required."
 
     try:
-        model, tokenizer = load_cached_peft_model(
-            adapter_path=adapter_path,
-            load_in_4bit=load_in_4bit,
-        )
+        with perf_metrics.stage("model_load"):
+            model, tokenizer = load_cached_peft_model(
+                adapter_path=adapter_path,
+                load_in_4bit=load_in_4bit,
+            )
     except Exception as exc:
         return None, str(exc)
 
@@ -1156,6 +1207,7 @@ def generate_quiz_local(
 
     for mb_start in range(0, len(items_to_generate), PARALLEL_MICRO_BATCH_SIZE):
         mb_chunk = items_to_generate[mb_start : mb_start + PARALLEL_MICRO_BATCH_SIZE]
+        perf_metrics.incr("parallel_micro_batches")
         mb_specs = []
         mb_meta = []
 
@@ -1222,11 +1274,13 @@ def generate_quiz_local(
 
             if raw_q is not None:
                 try:
-                    validated = _validate_local_question(
-                        raw_q, qtype, target_topic, target_diff, context=passage_text
-                    )
-                    cand_text = validated["question"].strip()
-                    if any(are_questions_duplicate(cand_text, ex) for ex in existing_texts):
+                    with perf_metrics.stage("validation"):
+                        validated = _validate_local_question(
+                            raw_q, qtype, target_topic, target_diff, context=passage_text
+                        )
+                        cand_text = validated["question"].strip()
+                        is_dup = any(are_questions_duplicate(cand_text, ex) for ex in existing_texts)
+                    if is_dup:
                         last_err = "Duplicate question generated"
                     else:
                         q_json = validated
@@ -1248,11 +1302,16 @@ def generate_quiz_local(
             # If parallel output failed validation, duplicate check, or had an error:
             # Fallback to sequential retry with correction hints!
             if q_json is None:
+                perf_metrics.incr("questions_needing_retry")
+                perf_metrics.incr(f"first_pass_failure.{_failure_label(last_err)}")
                 correction_hint = (
                     f"Your previous answer was rejected: {last_err}. "
                     "Generate a NEW, SPECIFIC question with real content from the context."
                 )
+                perf_metrics.push_scope("retry")
+                retry_t0 = time.perf_counter()
                 for retry_idx in range(1, LOCAL_MAX_RETRIES + 1):
+                    perf_metrics.incr("retry_attempts")
                     _safe_progress_callback(
                         progress_callback,
                         item_overall_idx,
@@ -1278,16 +1337,19 @@ def generate_quiz_local(
 
                     if retry_q is not None:
                         try:
-                            val_retry = _validate_local_question(
-                                retry_q, qtype, target_topic, target_diff, context=passage_text
-                            )
-                            c_text = val_retry["question"].strip()
-                            if any(are_questions_duplicate(c_text, ex) for ex in existing_texts):
+                            with perf_metrics.stage("validation"):
+                                val_retry = _validate_local_question(
+                                    retry_q, qtype, target_topic, target_diff, context=passage_text
+                                )
+                                c_text = val_retry["question"].strip()
+                                is_dup = any(are_questions_duplicate(c_text, ex) for ex in existing_texts)
+                            if is_dup:
                                 last_err = "Duplicate question generated"
                                 correction_hint = (
                                     f"Your previous question '{c_text[:50]}...' was already used. "
                                     "Generate a completely different question on another aspect of the passage."
                                 )
+                                perf_metrics.incr(f"retry_failure.{_failure_label(last_err)}")
                                 continue
                             q_json = val_retry
                             _safe_progress_callback(
@@ -1310,6 +1372,12 @@ def generate_quiz_local(
                     else:
                         last_err = retry_err
                         correction_hint = retry_err
+                    if q_json is None:
+                        perf_metrics.incr(f"retry_failure.{_failure_label(last_err)}")
+
+                perf_metrics.pop_scope()
+                perf_metrics.add_wall("retry_wall_s", time.perf_counter() - retry_t0)
+                perf_metrics.incr("retry_recovered" if q_json is not None else "retry_exhausted")
 
             if q_json is not None:
                 q_json["question_id"] = f"Q{item_overall_idx}"
@@ -1439,6 +1507,7 @@ def generate_quiz_local_batched(
     total_batches = len(batches)
     planned_start_idx = 1
 
+    perf_metrics.set_meta(local_batches=len(batches))
     for b_idx, batch_plan in enumerate(batches, 1):
         b_count = batch_plan["count"]
         b_types = batch_plan["target_types"]

@@ -17,6 +17,20 @@ import re
 from typing import Dict, Any, Optional, Tuple
 from dotenv import load_dotenv
 
+import perf_metrics
+
+
+def _record_cloud_usage(completion: Any) -> None:
+    """Record token usage and finish reason (numbers only) for the timing report."""
+    try:
+        usage = getattr(completion, "usage", None)
+        if usage is not None:
+            perf_metrics.incr("cloud_prompt_tokens", int(getattr(usage, "prompt_tokens", 0) or 0))
+            perf_metrics.incr("cloud_completion_tokens", int(getattr(usage, "completion_tokens", 0) or 0))
+        perf_metrics.set_meta(cloud_finish_reason=str(completion.choices[0].finish_reason))
+    except Exception:
+        pass
+
 # Load local .env if present
 load_dotenv(override=True)
 
@@ -249,38 +263,44 @@ class LLMService:
             eff_provider = "groq"
             self.model = "llama-3.3-70b-versatile"
 
+        perf_metrics.set_meta(cloud_provider=eff_provider, cloud_model=self.model, cloud_max_tokens=max_tokens)
         for attempt in range(2):
             try:
                 raw_response = ""
+                perf_metrics.incr("api_attempts")
                 if eff_provider == "groq":
                     from groq import Groq
-                    client = Groq(api_key=self.groq_key)
-                    completion = client.chat.completions.create(
-                        model=self.model,
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt}
-                        ],
-                        response_format={"type": "json_object"},
-                        temperature=temperature,
-                        max_tokens=max_tokens
-                    )
+                    with perf_metrics.stage("api_request"):
+                        client = Groq(api_key=self.groq_key)
+                        completion = client.chat.completions.create(
+                            model=self.model,
+                            messages=[
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_prompt}
+                            ],
+                            response_format={"type": "json_object"},
+                            temperature=temperature,
+                            max_tokens=max_tokens
+                        )
                     raw_response = completion.choices[0].message.content or ""
+                    _record_cloud_usage(completion)
 
                 elif eff_provider == "openai":
                     from openai import OpenAI
-                    client = OpenAI(api_key=self.openai_key)
-                    completion = client.chat.completions.create(
-                        model=self.model,
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt}
-                        ],
-                        response_format={"type": "json_object"},
-                        temperature=temperature,
-                        max_tokens=max_tokens
-                    )
+                    with perf_metrics.stage("api_request"):
+                        client = OpenAI(api_key=self.openai_key)
+                        completion = client.chat.completions.create(
+                            model=self.model,
+                            messages=[
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_prompt}
+                            ],
+                            response_format={"type": "json_object"},
+                            temperature=temperature,
+                            max_tokens=max_tokens
+                        )
                     raw_response = completion.choices[0].message.content or ""
+                    _record_cloud_usage(completion)
 
                 else:
                     return None, f"Unsupported LLM provider: {eff_provider}"
@@ -290,8 +310,9 @@ class LLMService:
                         continue
                     return None, "Received empty response from LLM provider."
 
-                cleaned = self.clean_json_text(raw_response)
-                parsed = json.loads(cleaned)
+                with perf_metrics.stage("response_parsing"):
+                    cleaned = self.clean_json_text(raw_response)
+                    parsed = json.loads(cleaned)
                 return parsed, None
 
             except json.JSONDecodeError as jde:

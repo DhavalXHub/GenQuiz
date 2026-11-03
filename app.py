@@ -15,6 +15,7 @@ Main Streamlit Application:
 
 from __future__ import annotations
 import os
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import streamlit as st
 import pandas as pd
@@ -43,6 +44,16 @@ from conversational_agent import (
     handle_document_change,
     handle_conversational_turn,
 )
+import perf_metrics
+
+
+def _store_perf_report(previous_report: Optional[Dict[str, Any]]) -> None:
+    """Keep the timing report of a generation that ran in this script run (if any)."""
+    report = perf_metrics.last_report()
+    if report is not None and report is not previous_report:
+        report = dict(report)
+        report["pdf_extraction_s"] = st.session_state.get("pdf_extraction_s")
+        st.session_state.perf_report = report
 
 # Streamlit Page Setup
 st.set_page_config(
@@ -306,7 +317,9 @@ with tab_quiz:
         if uploaded_file is not None:
             with st.spinner("Extracting text via PyMuPDF..."):
                 pdf_bytes = uploaded_file.read()
+                _pdf_t0 = time.perf_counter()
                 pdf_result = extract_text_from_pdf(pdf_bytes)
+                st.session_state.pdf_extraction_s = round(time.perf_counter() - _pdf_t0, 4)
                 st.session_state.extracted_pdf_data = pdf_result
 
             # Document state isolation & change detection
@@ -380,6 +393,7 @@ with tab_quiz:
                 generator = QuizGenerator(st.session_state.dataset_manager, llm_service)
 
                 chat_status = st.empty()
+                _prev_perf = perf_metrics.last_report()
                 with chat_status.status("Processing your conversational request...", expanded=True) as status:
                     def chat_progress(current=0, total=0, msg="", stage="progress", **extra):
                         status.write(f"⚡ {stage.title()}: {msg}")
@@ -396,6 +410,7 @@ with tab_quiz:
                     status.update(label="Complete!", state="complete", expanded=False)
 
                 chat_status.empty()
+                _store_perf_report(_prev_perf)
 
                 if updated_quiz is not None and updated_quiz is not st.session_state.quiz:
                     last_intent = st.session_state.conversation_state.get("last_intent")
@@ -587,6 +602,7 @@ with tab_quiz:
                 # Progress UI errors must never break quiz generation
                 pass
 
+        _prev_perf = perf_metrics.last_report()
         with st.spinner("Analyzing document, matching topic-relevant passages, and formulating questions..."):
             try:
                 generated_quiz = generator.generate_quiz(
@@ -642,6 +658,40 @@ with tab_quiz:
                     - **Local Model:** Confirm that `fine_tuned_adapter/` is present if using the local model.
                     - **Demo Mode:** You can switch to **Demo Mode** to test the system with verified dataset questions without API credentials.
                     """)
+        _store_perf_report(_prev_perf)
+
+    # Optional performance breakdown of the most recent generation (collapsed by default)
+    _perf = st.session_state.get("perf_report")
+    if _perf:
+        _meta = _perf.get("meta", {})
+        with st.expander(f"⏱️ Performance Breakdown — last generation: {_perf['total_s']:.2f}s", expanded=False):
+            _model_state = (
+                "cold (model loaded during this run)" if _meta.get("model_cold_load")
+                else ("warm (model already cached)" if _meta.get("provider") == "local" else "n/a")
+            )
+            st.caption(
+                f"Provider: `{_meta.get('provider')}` · Model: `{_meta.get('model')}` · "
+                f"Status: `{_meta.get('status')}` · Model state: {_model_state}"
+                + (" · includes first CUDA inference in this process" if _meta.get("includes_first_inference_in_process") else "")
+            )
+            _counters = _perf.get("counters", {})
+            _c1, _c2, _c3, _c4 = st.columns(4)
+            _c1.metric("Requested", _meta.get("requested_count", "—"))
+            _c2.metric("Delivered", _meta.get("delivered_count", "—"))
+            _c3.metric("Retry attempts", _counters.get("retry_attempts", 0))
+            _c4.metric("Batches / micro-batches", f"{_meta.get('local_batches', 1)} / {_counters.get('parallel_micro_batches', 0)}")
+            _rows = list(_perf.get("stages", []))
+            if _perf.get("pdf_extraction_s") is not None:
+                _rows.insert(0, {"stage": "pdf_extraction (outside total, runs on upload/rerun)", "seconds": _perf["pdf_extraction_s"], "calls": 1, "pct_of_total": None})
+            _rows.append({"stage": "unaccounted (UI callbacks, glue code)", "seconds": _perf.get("unaccounted_s", 0.0), "calls": None, "pct_of_total": None})
+            st.dataframe(pd.DataFrame(_rows), use_container_width=True, hide_index=True)
+            _extra = {k: v for k, v in _perf.get("wall", {}).items()}
+            _extra.update({k: v for k, v in _counters.items() if k not in ("retry_attempts", "parallel_micro_batches")})
+            for _k in ("peak_gpu_allocated_mb", "peak_gpu_reserved_mb", "gpu_name", "error_type", "post_validation_rejected", "cloud_finish_reason"):
+                if _k in _meta:
+                    _extra[_k] = _meta[_k]
+            if _extra:
+                st.json(_extra, expanded=False)
 
     # 3. Quiz Player Section (Native Streamlit Containers for Perfect Theme Contrast)
     if st.session_state.quiz is not None:

@@ -12,12 +12,14 @@ Features:
 """
 
 import re
+import time
 from typing import List, Dict, Any, Optional, Tuple, Set
 import pandas as pd
 from pydantic import BaseModel, Field, field_validator
 from dataset import DatasetManager
 from llm_service import LLMService
 from pdf_processor import prioritize_topic_passages, check_topic_in_text
+import perf_metrics
 
 
 class TopicMismatchError(ValueError):
@@ -594,6 +596,36 @@ class QuizGenerator:
         progress_callback: Optional[Any] = None,
     ) -> GeneratedQuiz:
         """
+        Instrumented entry point: records per-stage timings (see perf_metrics)
+        around the unchanged generation pipeline in `_generate_quiz_impl`.
+        The report is available afterwards via `perf_metrics.last_report()`.
+        """
+        # Defensive lookups: instrumentation must never break generation
+        provider = "demo" if force_demo else getattr(self.llm_service, "provider", None)
+        model_name = "Prewritten Verified Dataset" if force_demo else getattr(self.llm_service, "model", None)
+        model_state = perf_metrics.model_state()
+        with perf_metrics.record_generation(
+            provider=provider,
+            model=model_name,
+            model_loaded_before_run=model_state["loaded_in_process"] if provider == "local" else None,
+        ):
+            quiz = self._generate_quiz_impl(
+                pdf_text_or_dict,
+                user_prompt,
+                force_demo=force_demo,
+                progress_callback=progress_callback,
+            )
+            perf_metrics.set_meta(delivered_count=len(quiz.questions))
+            return quiz
+
+    def _generate_quiz_impl(
+        self,
+        pdf_text_or_dict: Any,
+        user_prompt: str,
+        force_demo: bool = False,
+        progress_callback: Optional[Any] = None,
+    ) -> GeneratedQuiz:
+        """
         Main generation pipeline:
         1. Parse user prompt
         2. Prioritize relevant passages from PDF
@@ -607,6 +639,11 @@ class QuizGenerator:
         type_counts = parsed_params.get("type_counts", {})
         target_diff = parsed_params["difficulty"]
         target_count = parsed_params["count"]
+        perf_metrics.set_meta(
+            requested_count=target_count,
+            requested_types=list(type_counts.keys()) or list(target_types),
+            difficulty=target_diff,
+        )
 
         # Enforce question count limit (1 <= target_count <= MAX_SUPPORTED_QUESTIONS)
         if target_count < 1:
@@ -663,12 +700,13 @@ class QuizGenerator:
                 "has_page_numbers": False,
             }
 
-        prioritized_info = prioritize_topic_passages(
-            doc_to_process,
-            target_topic,
-            qtype=target_types[0] if target_types else None,
-            difficulty=target_diff,
-        )
+        with perf_metrics.stage("passage_retrieval"):
+            prioritized_info = prioritize_topic_passages(
+                doc_to_process,
+                target_topic,
+                qtype=target_types[0] if target_types else None,
+                difficulty=target_diff,
+            )
         if not prioritized_info["has_topic_match"]:
             raise TopicMismatchError(
                 topic=target_topic,
@@ -681,12 +719,13 @@ class QuizGenerator:
         missing_topics = prioritized_info.get("missing_topics", [])
 
         # Retrieve relevant dataset exemplars (strictly matching topic/type)
-        few_shot_examples = self.dataset_manager.get_few_shot_examples(
-            target_topic=target_topic if target_topic != "General PDF Content" else None,
-            target_types=target_types,
-            target_difficulty=target_diff,
-            limit=3
-        )
+        with perf_metrics.stage("few_shot_selection"):
+            few_shot_examples = self.dataset_manager.get_few_shot_examples(
+                target_topic=target_topic if target_topic != "General PDF Content" else None,
+                target_types=target_types,
+                target_difficulty=target_diff,
+                limit=3
+            )
         example_ids = [ex["question_id"] for ex in few_shot_examples]
 
         # Generate via Local Fine-Tuned Model or Cloud LLM
@@ -765,8 +804,10 @@ class QuizGenerator:
                 raise RuntimeError(f"Live LLM quiz generation failed: {error_msg}")
 
         # Validate with Pydantic and enforce schema
+        post_validation_t0 = time.perf_counter()
         try:
             questions_data = parsed_json.get("questions", [])
+            perf_metrics.set_meta(raw_questions_returned=len(questions_data))
             raw_validated: List[GeneratedQuestion] = []
             skipped_invalid: List[str] = []
             valid_markers = extract_valid_source_markers(pdf_context_text)
@@ -875,6 +916,9 @@ class QuizGenerator:
                 target_topic=target_topic,
                 target_diff=target_diff
             )
+            perf_metrics.add_time("post_validation", time.perf_counter() - post_validation_t0)
+            perf_metrics.set_meta(post_validation_rejected=max(0, len(questions_data) - len(raw_validated)))
+            assembly_t0 = time.perf_counter()
 
             validation_notes = [
                 f"Requested: {target_count} questions ({target_diff} difficulty)",
@@ -907,7 +951,7 @@ class QuizGenerator:
                 source_grounding = "Authoritative uploaded PDF document"
                 gen_note = f"✨ Live AI Generated: Formulated by {provider_name} ({model_name}) using {len(example_ids)} dataset exemplars for in-context style guidance."
 
-            return GeneratedQuiz(
+            assembled_quiz = GeneratedQuiz(
                 title=str(parsed_json.get("title", f"Quiz on {target_topic}")),
                 topic=str(parsed_json.get("topic", target_topic)),
                 difficulty=target_diff,
@@ -922,6 +966,8 @@ class QuizGenerator:
                 topic_coverage=topic_coverage,
                 missing_topics=missing_topics,
             )
+            perf_metrics.add_time("result_assembly", time.perf_counter() - assembly_t0)
+            return assembled_quiz
 
         except Exception as ve:
             raise ValueError(f"Failed to validate LLM output structure: {str(ve)}")
