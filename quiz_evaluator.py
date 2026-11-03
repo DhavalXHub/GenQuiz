@@ -16,7 +16,7 @@ Features:
 import re
 import string
 from typing import Dict, Any, List, Optional
-from quiz_generator import GeneratedQuiz, GeneratedQuestion
+from quiz_generator import GeneratedQuiz
 from llm_service import LLMService
 
 # Standard English stopwords to exclude when analyzing concept token overlap
@@ -116,9 +116,11 @@ class SemanticShortAnswerEvaluator:
         if not evaluable_items:
             return results
 
-        # Attempt LLM evaluation if service is configured
+        # Attempt LLM evaluation if a cloud grader is configured. The local fine-tuned model is
+        # trained to WRITE quiz questions, not to grade free text, so it is not used as a grader;
+        # local runs use the labelled rule-based fallback below.
         llm_success = False
-        if llm_service and llm_service.has_active_credentials():
+        if llm_service and getattr(llm_service, "provider", None) != "local" and llm_service.has_active_credentials():
             try:
                 system_prompt = (
                     "You are an expert academic evaluator assessing student responses in an AI assessment system.\n"

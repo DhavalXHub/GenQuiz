@@ -13,12 +13,12 @@ Features:
 
 import re
 import time
-from typing import List, Dict, Any, Optional, Tuple, Set
+from typing import List, Dict, Any, Optional, Tuple
 import pandas as pd
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, field_validator
 from dataset import DatasetManager
 from llm_service import LLMService
-from pdf_processor import prioritize_topic_passages, check_topic_in_text
+from pdf_processor import prioritize_topic_passages
 import perf_metrics
 
 

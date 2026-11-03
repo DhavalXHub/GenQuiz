@@ -6,7 +6,7 @@
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.40%2B-FF4B4B.svg)](https://streamlit.io/)
 [![Groq Cloud](https://img.shields.io/badge/Groq-API-F55036.svg)](https://groq.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests Passing](https://img.shields.io/badge/Tests-221%20Passed-brightgreen.svg)](#q-testing-and-reliability)
+[![Tests Passing](https://img.shields.io/badge/Tests-356%20Passed-brightgreen.svg)](#q-testing-and-reliability)
 
 GenQuiz 2.0 is an academic Generative AI assessment engineering platform designed to automatically synthesize rigorous, document-grounded quizzes directly from educational and technical PDF documents. It bridges the gap between raw document ingestion and pedagogical assessment by combining **lexical BM25 information retrieval**, **Maximal Marginal Relevance (MMR) passage diversity**, a **locally hosted fine-tuned open-source Large Language Model (Qwen2.5-1.5B-Instruct + LoRA adapter)** running with **parallel micro-batching on consumer GPUs**, and high-throughput **Cloud LLM generation via Groq and OpenAI**.
 
@@ -30,6 +30,7 @@ GenQuiz 2.0 is an academic Generative AI assessment engineering platform designe
 - [I. Question Generation, Schema Validation & Reliability](#i-question-generation-schema-validation--reliability)
 - [J. Conversational Quiz Assistant (8 Intent Architecture)](#j-conversational-quiz-assistant-8-intent-architecture)
 - [K. Quiz Evaluation & Cognitive Mastery Tracking](#k-quiz-evaluation--cognitive-mastery-tracking)
+- [K2. Diagnostic Assessment, Adaptive Learning & Answer Verification](#k2-diagnostic-assessment-adaptive-learning--answer-verification)
 - [L. Project Folder Structure](#l-project-folder-structure)
 - [M. Hardware & Software Requirements](#m-hardware--software-requirements)
 - [N. Installation & Setup Guide](#n-installation--setup-guide)
@@ -91,6 +92,11 @@ GenQuiz 2.0 addresses these challenges through a deterministic retrieval engine 
 | **Conversational Assistant** | State-managed 8-intent conversational agent (`conversational_agent.py`) with document change detection. | Enables natural dialogue: refine difficulty, expand questions, explain solutions, and query document content. |
 | **ReportLab Assessment Export** | Deterministic PDF generation compiling quiz sheets, answer keys, explanations, and student scorecards. | Produces professional, printable PDF assessment documents with clean academic styling. |
 | **Offline Verified Dataset Mode** | Curated 50-item academic dataset (`genquiz_dataset.csv`) with automatic type and topic top-up. | Enables immediate testing, demonstration, and evaluation without API keys or GPU loading. |
+| **In-Memory LoRA Merge** | `merge_and_unload()` at load time in BF16/FP16 (`LOCAL_MERGE_LORA=0` rolls back; never for 4-bit; nothing written to disk). | Measured ~2x faster local decoding with numerically equivalent outputs (see §P). |
+| **Answer Verification** | `answer_verifier.py`: advisory source checks, batched local re-check, cloud review; bounded regeneration. | Lowers the rate of wrong answer keys and labels every question's verification status honestly. |
+| **Diagnostic Assessment** | `diagnostic.py` / `diagnostic_ui.py`: whole-document quiz, topics from PDF headings, topic-wise analysis dashboard. | Shows strong, developing and weak topics from the student's actual answers. |
+| **Adaptive Learning** | `adaptive.py` / `adaptive_ui.py`: section-targeted practice quizzes, evidence-based difficulty, progress tracking. | Lets students practise weak topics and measure improvement against their diagnostic. |
+| **Performance Instrumentation** | `perf_metrics.py`: optional per-stage timers (load, prefill/decode, retries, cloud request). | Collapsed "⏱️ Performance Breakdown" in the UI; does not change generation. |
 
 ---
 
@@ -117,7 +123,7 @@ GenQuiz 2.0 addresses these challenges through a deterministic retrieval engine 
 
 ## E. System Architecture
 
-The following diagram illustrates the complete end-to-end dataflow across the three available generation pipelines:
+The following diagram illustrates the complete end-to-end dataflow across the three available generation pipelines. On top of it sits a **learning layer**: the Diagnostic Assessment and Adaptive Learning tabs call the same `QuizGenerator`, the answer verifier and `QuizEvaluator`, and keep attempt history per document fingerprint ([§K2](#k2-diagnostic-assessment-adaptive-learning--answer-verification)). The learning flow is: **PDF upload → diagnostic → topic-wise analysis → targeted practice quiz → reassessment → progress dashboard**.
 
 ```mermaid
 flowchart TD
@@ -217,6 +223,7 @@ flowchart TD
   - Accurate Bloom taxonomy alignment (Remember, Understand, Apply, Analyze).
 - **What the Adapter DOES NOT Teach:**
   - The adapter does **not** inject static domain knowledge into weights. It learns the *formulation style* and relies on the user's uploaded PDF text supplied during inference for facts.
+- **In-Memory Merge at Inference:** By default the adapter is merged into the BF16 base weights in memory (`merge_and_unload()`), removing per-layer LoRA overhead. A blinded evaluation found no quality difference (21/40 vs 20/40 correct keys, p = 1.00) and teacher-forced KL of 0.0007 vs. the unmerged model. Set `LOCAL_MERGE_LORA=0` to use the unmerged PEFT model; 4-bit loading is never merged.
 
 ### 3. Quantization Analysis: BF16 vs. NF4
 During Phase 5 technical verification, isolated multi-process benchmarks were conducted on the **RTX 4050 Laptop GPU (6 GB)** comparing **BF16** against **4-bit NormalFloat (NF4)** using BitsAndBytes.
@@ -342,6 +349,9 @@ To avoid selecting three passages from the same introductory paragraph, MMR bala
 $$\text{MMR} = \arg\max_{D_i \in R \setminus S} \left[ \lambda \cdot \text{Sim}_1(D_i, Q) - (1 - \lambda) \cdot \max_{D_j \in S} \text{Sim}_2(D_i, D_j) \right]$$
 - $\lambda = 0.65$: Ensures 65% weight on topic relevance and 35% penalty on lexical similarity to previously selected passages.
 
+### 3b. Section-Level Passages
+PyMuPDF often returns a page without blank lines, so numbered headings appearing mid-page (e.g. `4. Positional Encoding`) now start a new passage (`split_blocks_at_numbered_headings`). On the sample PDF this yields one passage per section (5 instead of 2), each with its real page and section, and the local generator assigns distinct passages to questions before reusing any. In a blinded comparison this segmentation scored 21/40 vs 16/40 correct keys (not statistically significant; p = 0.37).
+
 ### 4. Retrieval Limitations
 - **No Optical Character Recognition (OCR):** Scanned image-only PDFs without an embedded text layer cannot be read.
 - **Lexical Matching:** BM25 matches lexical terms rather than dense embedding vectors; queries must share vocabulary with the document.
@@ -427,6 +437,34 @@ Topics are aggregated and scored:
 - **Strong Areas ($\ge 75\%$ accuracy):** Highlighted with positive reinforcement.
 - **Weak Areas ($< 75\%$ accuracy):** Flagged with adaptive recommendations and a single-click button to *"Generate Targeted Quiz on Weak Topics"*.
 
+> When the local model is the active provider, short answers are graded by the labelled rule-based fallback: the local adapter is trained to write questions, not to grade free text. Cloud providers still use the semantic rubric.
+
+---
+
+## K2. Diagnostic Assessment, Adaptive Learning & Answer Verification
+
+### Diagnostic Assessment (🩺 tab)
+1. Use the PDF from the Quiz Generator tab or upload another; choose question count (default 10), difficulty and types.
+2. A whole-document quiz is generated by the existing pipeline (no topic phrase, so MMR spreads questions across sections).
+3. **Topics come only from the PDF:** section headings detected by the segmenter, or one topic per page when a PDF has no headings.
+4. **Question → topic mapping** uses, in order: verified section metadata, the evidence quote, page metadata (only when that page holds one topic), then content overlap. Each question records its mapping basis; anything else is reported as *Unmapped*, never guessed.
+5. Results: score, colour-coded topic chart, Strong (≥75%) / Developing (50–74%) / Weak (<50%) topics, *tentative* when a topic had fewer than 2 questions, untested topics as *not assessed*, concepts to revise, question review with explanation and source, and a recommended next step.
+
+### Adaptive Learning (📈 tab)
+- **Topic ranking:** latest evidence per topic, pooling newest attempts until ≥2 answered questions; Weak first, then Developing. Strong topics are never recommended.
+- **Targeted quiz:** the generator receives a sub-document containing only the selected sections' passages (real pages and headings), so all questions come from those sections. If a section is too short, the request is capped (~1 question per 120 characters) or refused with an explanation.
+- **Difficulty:** pooled recent accuracy <50% → Easy, 50–74% → Medium, ≥75% → Hard. Fewer than 2 answered questions → Medium by default (no decision from one question). The student can override it.
+- **No repeats:** earlier questions on the same document are passed to the generator's existing duplicate checks (`exclude_questions`), with a final filter as a safety net.
+- **Progress:** per topic, first diagnostic vs. latest result: Improved (≥ +20 pp), Improving (+5–19), Declined (≤ −5), Strong, No change, or Not assessed; plus learning history.
+- **Persistence:** Streamlit session state, keyed by a document fingerprint (filename, counts and a full-text hash), so different PDFs never mix. **History is lost when the browser session resets or the app restarts.**
+
+### Answer Verification (calibrated, honest)
+Calibrated on blind-graded questions:
+- **Lexical source checks are advisory.** They rejected 27–60% of correct keys, so they set a status but never reject.
+- **The local self-check re-solves each question from its passage in two option orders.** It caught ~26–45% of wrong keys with ~0–7% false rejections, and it is the only local rejection rule. Rejected questions are regenerated within the existing retry limit.
+- **Cloud generation adds one batched review call** to the same provider, plus at most one top-up call for rejected questions.
+- **Per-question badges say "re-checked", never "verified correct".** An evidence-quoting prompt was tested and reverted for the local model because it lowered blind-graded accuracy.
+
 ---
 
 ## L. Project Folder Structure
@@ -434,7 +472,14 @@ Topics are aggregated and scored:
 ```
 D:\GenQuiz\
 ├── app.py                                  # Primary Streamlit application entry point
+├── adaptive.py                             # Adaptive learning logic: topic ranking, difficulty, progress
+├── adaptive_ui.py                          # 📈 Adaptive Learning tab
+├── answer_verifier.py                      # Calibrated answer-key verification and status labels
 ├── conversational_agent.py                 # 8-intent conversational quiz assistant
+├── diagnostic.py                           # Diagnostic assessment: topics, mapping, analysis, store
+├── diagnostic_ui.py                        # 🩺 Diagnostic Assessment tab (shared answer/results views)
+├── perf_metrics.py                         # Optional per-stage performance instrumentation
+├── ui_messages.py                          # Shared user-facing error and AI-limitation wording
 ├── dataset.py                              # DatasetManager for CSV exemplar retrieval
 ├── DATASET_METHODOLOGY.md                  # Comprehensive dataset methodology guide
 ├── export_utils.py                         # ReportLab PDF assessment exporter
@@ -459,7 +504,13 @@ D:\GenQuiz\
 ├── sample_documents/
 │   └── attention_and_transformers.pdf      # Sample textbook PDF for testing & benchmarking
 └── tests/
+    ├── test_adaptive.py                    # Adaptive learning: selection, targeting, difficulty, progress, UI
+    ├── test_answer_verification.py         # Verification policy, self-check, cloud review, segmentation
     ├── test_conversational_quiz.py         # Tests for conversational assistant intents
+    ├── test_diagnostic.py                  # Diagnostic: topics, mapping, scoring, store, UI
+    ├── test_integration_polish.py          # Error wording, local short-answer grading, result notices
+    ├── test_lora_merge.py                  # In-memory merge, rollback switch, 4-bit, device detection
+    ├── test_perf_metrics.py                # Instrumentation does not alter generation settings
     ├── test_dataset.py                     # Tests for dataset loading and validation
     ├── test_fast_inference.py              # Tests for parallel micro-batching and latency
     ├── test_grounding_and_alignment.py     # Tests for PDF grounding and distractor alignment
@@ -529,6 +580,16 @@ GROQ_MODEL=llama-3.3-70b-versatile
 LLM_PROVIDER=groq
 ```
 
+Optional settings (defaults shown):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LOCAL_MERGE_LORA` | `1` | Merge the LoRA adapter in memory at load (BF16/FP16). `0` = unmerged rollback. |
+| `LOCAL_LOAD_IN_4BIT` | `0` | 4-bit NF4 loading for GPUs with <4 GB VRAM (slower; never merged). |
+| `QUIZ_VERIFICATION` | `1` | `0` disables answer-key verification. |
+| `QUIZ_VERIFIER` | `auto` | `auto` (local self-check / same-provider cloud review), `local`, `cloud` (opt-in: sends passages to the cloud for local quizzes), `off`. |
+| `LOCAL_MIN_SUCCESS_RATIO` | `0.5` | Minimum share of requested questions for partial delivery. |
+
 ### 5. Launch the Streamlit Web Application
 ```powershell
 streamlit run app.py --server.port 8502
@@ -551,12 +612,34 @@ Open [http://localhost:8502](http://localhost:8502) in your browser.
 9. **Submit & Evaluate:** Click **✅ Submit Answers & Evaluate**. View earned score, percentage, passing status, and cognitive mastery diagnostics.
 10. **Export Report:** Click **📥 Download Assessment Report (PDF)** to download a formatted PDF evaluation sheet.
 11. **Chat with Assistant:** Switch to the *💬 Conversational Assistant* tab to ask for answer explanations, request harder questions, or ask questions about the PDF text.
+12. **Diagnostic Assessment:** Open *🩺 Diagnostic Assessment*, keep the uploaded PDF, choose 10 questions, click **🩺 Start Diagnostic Assessment**, answer, and submit to see topic-wise strengths and weaknesses.
+13. **Adaptive Learning:** Open *📈 Adaptive Learning*, accept the recommended weak topic and difficulty, click **🎯 Generate Adaptive Quiz**, submit, and review the topic-by-topic progress table and learning history.
 
 ---
 
 ## P. Empirical Performance Benchmarks
 
-All benchmarks were measured in isolated execution on the **NVIDIA GeForce RTX 4050 Laptop GPU (6 GB VRAM)** using `sample_documents/attention_and_transformers.pdf` and the fine-tuned LoRA model in native **BF16 precision**.
+### Measured in the final GenQuiz 2.0 integration (RTX 4050 Laptop, 6 GB; sample PDF; BF16)
+
+These numbers come from instrumented runs in this phase (`perf_metrics`), using the sample 2-page PDF. Expect different values on larger documents.
+
+| Measurement | Result |
+|---|---|
+| Decode time per step, unmerged LoRA (input-device bug present) | 67.8–71.3 ms |
+| …after `_model_input_device()` fix, unmerged | 50.4–51.3 ms |
+| …after fix + in-memory LoRA merge (current default) | 26.6–28.4 ms |
+| Warm 5-MCQ quiz (merged, after the model is loaded) | 9.9–18.7 s (retries cause the spread) |
+| Peak VRAM allocated during generation | 3,335 MB unmerged → 3,145 MB merged |
+| First standard quiz in a fresh process (model load included), 5 questions via the UI | 60.0 s |
+| Diagnostic, 10 questions via the UI (first generation in process) | 37.3–46.9 s |
+| Adaptive practice quiz, 2 questions (section-capped) via the UI | 5.7–15.7 s |
+| Conversational turns (create / harder / add 2 / focus / explain) | 11.7 / 6.9 / 7.9 / 20.5 / 0.2 s |
+
+Blinded answer-key accuracy (local model, sample PDF, one grader, pre-registered rubric): merged 21/40 vs unmerged 20/40 (p = 1.00). In a 2×2 test, old prompt + section passages scored 13/20. Answer keys remain the main quality limitation.
+
+### Earlier measurements (reported in previous sessions, not re-measured)
+
+The tables below come from earlier reports (`GENQUIZ_2.0_*.md`, `GENQUIZ_GROQ_VALIDATION_AUDIT.md`), produced before the LoRA merge and device fix.
 
 ### Local Generation: Baseline vs. Optimized Batched Inference
 
@@ -584,25 +667,13 @@ GenQuiz 2.0 incorporates a comprehensive automated regression suite executed via
 pytest tests -v
 ```
 
-### Verified Test Suite Status: **221 Passed, 0 Failed (100% Green)**
+### Verified Test Suite Status: **356 Passed, 0 Failed** (17 test modules)
 
 ```
-============================== test session starts ==============================
-collected 221 items
-
-tests/test_conversational_quiz.py ..........                             [ 15%]
-tests/test_dataset.py ....................                               [ 30%]
-tests/test_fast_inference.py .............                               [ 45%]
-tests/test_grounding_and_alignment.py .....................              [ 60%]
-tests/test_intelligent_pdf_selection.py ................                 [ 75%]
-tests/test_local_batching.py .......................                     [ 85%]
-tests/test_local_model.py ..........                                     [ 90%]
-tests/test_pdf_processor.py .....................                        [ 95%]
-tests/test_quiz_evaluator.py ....................                        [ 98%]
-tests/test_ui_grounding_visibility.py ....                               [100%]
-
-======================== 221 passed, 12 warnings in 7.70s =======================
+356 passed, 36 warnings in 16.80s
 ```
+
+The warnings come from Streamlit's internal chart code (a pandas deprecation), not from GenQuiz. All model calls in the automated suite are **mocked**; real local-model behaviour was checked separately with end-to-end smoke tests through the Streamlit UI (standard quiz, conversational assistant, diagnostic, adaptive learning). The cloud paths (Groq/OpenAI structured output, review call, top-up, auth and rate-limit errors) are covered by **mocked tests only**.
 
 ### Test Coverage Highlights
 - **`test_local_batching.py`:** Verifies left-padding tensor shapes, micro-batch chunking, and type-calibrated token budgets.
@@ -619,7 +690,11 @@ tests/test_ui_grounding_visibility.py ....                               [100%]
 1. **No Scanned PDF OCR:** Ingestion relies on embedded text streams extracted via PyMuPDF; scanned image-only PDFs without an OCR layer produce empty text.
 2. **Lexical Rather than Dense Retrieval:** Passage ranking uses Okapi BM25 and MMR; technical synonyms not present in the document require exact or near-exact vocabulary matches.
 3. **Context Length Constraint:** PDF inputs are bounded to 15,000 characters to prevent context overflow on consumer GPUs.
-4. **Heuristic Fallback for Short Answers:** When offline, short-answer grading relies on content-token overlap heuristics, which may not capture complex multi-clause reasoning.
+4. **Heuristic Fallback for Short Answers:** When offline or using the local model, short-answer grading relies on content-token overlap heuristics, which may not capture complex multi-clause reasoning.
+5. **Answer-Key Accuracy (most important):** In blinded evaluations about 50–65% of the local model's MCQ answer keys were judged correct against the source. Verification lowers but does not eliminate wrong keys; the UI labels this. Use a cloud provider when accuracy matters most.
+6. **Session-Only Learning History:** Diagnostic and adaptive history is kept in Streamlit session state and is lost on a browser session reset or app restart.
+7. **Small Sections Give Small Practice Quizzes:** Adaptive quizzes are capped to what a section's text can support (~1 question per 120 characters).
+8. **Cloud Paths Mock-Tested:** Groq/OpenAI generation, review and top-up are verified with mocked tests; live API behaviour was not re-measured in the final phase.
 
 ### Future Scope & Planned Enhancements
 - [ ] Integration of lightweight on-device OCR (e.g., Tesseract or Surya OCR) for scanned handouts.
@@ -714,4 +789,4 @@ It cannot extract text from scanned image-only PDFs without an external OCR tool
 
 ---
 
-*Authored for the GenQuiz 2.0 Project Repository. Verified against project codebase, unit test suite (221 tests passing), and empirical GPU benchmark logs.*
+*Authored for the GenQuiz 2.0 Project Repository. Verified against project codebase, unit test suite (356 tests passing), and instrumented GPU runs. Earlier benchmark tables are labelled as reported in previous sessions.*

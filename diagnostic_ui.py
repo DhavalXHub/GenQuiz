@@ -23,6 +23,7 @@ from diagnostic import (
 from pdf_processor import extract_text_from_pdf
 from quiz_evaluator import QuizEvaluator
 from quiz_generator import QuizGenerator
+from ui_messages import ANSWER_KEY_NOTICE, show_generation_error
 
 _STATUS_COLORS = {"Strong": "#16a34a", "Developing": "#d97706", "Weak": "#dc2626"}
 
@@ -91,7 +92,7 @@ def _render_answer_form(entry: Dict[str, Any], attempt: Dict[str, Any], llm_serv
                 else:
                     answers[q.question_id] = st.text_input("Your answer", key=k)
         label = "✅ Submit Diagnostic" if kind == "diagnostic" else "✅ Submit Practice Quiz"
-        submitted = st.form_submit_button(label, type="primary", use_container_width=True)
+        submitted = st.form_submit_button(label, type="primary", width="stretch")
     slot = "active" if kind == "diagnostic" else "adaptive_active"
     if st.button("Cancel this " + ("diagnostic" if kind == "diagnostic" else "practice quiz"), key=f"diag_cancel_{aid}"):
         entry[slot] = None
@@ -142,6 +143,7 @@ def _render_dashboard(attempt: Dict[str, Any], history: list, title: str = "3. D
         c2.metric("Correct answers", f"{o['correct']} / {o['total_questions']}")
         c3.metric("Topics assessed", f"{len(a['topics'])} / {a['document_topic_count']}")
         c4.metric("Unmapped questions", a["unmapped_questions"])
+    st.caption(ANSWER_KEY_NOTICE)
 
     rec = a["recommendation"]
     st.info(f"🎯 **Recommended next step:** {rec['message']}")
@@ -150,7 +152,7 @@ def _render_dashboard(attempt: Dict[str, Any], history: list, title: str = "3. D
         st.markdown("##### Topic-wise performance")
         chart = _topic_chart(a["topics"])
         if chart is not None:
-            st.altair_chart(chart, use_container_width=True)
+            st.altair_chart(chart, width="stretch")
         col_s, col_d, col_w = st.columns(3)
         tentative = {r["topic"] for r in a["topics"] if "tentative" in r["status"]}
         for col, title, items in ((col_s, "🟢 Strong (≥75%)", a["strong_topics"]),
@@ -167,7 +169,7 @@ def _render_dashboard(attempt: Dict[str, Any], history: list, title: str = "3. D
             st.caption("*Tentative* = fewer than 2 questions on that topic; treat as an early signal.")
         table = pd.DataFrame(a["topics"])[["topic", "pages", "questions", "correct", "accuracy", "status"]]
         table["pages"] = table["pages"].apply(lambda p: ", ".join(map(str, p)) if p else "—")
-        st.dataframe(table, use_container_width=True, hide_index=True)
+        st.dataframe(table, width="stretch", hide_index=True)
     else:
         st.warning("No question could be linked to a document topic, so no topic-wise scores are shown.")
     if a["not_assessed_topics"]:
@@ -213,7 +215,7 @@ def _render_dashboard(attempt: Dict[str, Any], history: list, title: str = "3. D
             "Completed": h.get("completed"), "Questions": h["analysis"]["overall"]["total_questions"],
             "Difficulty": h["settings"]["difficulty"], "Score (%)": h["analysis"]["overall"]["percentage"],
             "Weak topics": ", ".join(h["analysis"]["weak_topics"]) or "—",
-        } for h in history]), use_container_width=True, hide_index=True)
+        } for h in history]), width="stretch", hide_index=True)
 
 
 def render_diagnostic_tab(llm_service: Any, provider_name: str, provider_info: Dict[str, Any],
@@ -255,7 +257,7 @@ def render_diagnostic_tab(llm_service: Any, provider_name: str, provider_info: D
             difficulty = c2.selectbox("Difficulty", ["Easy", "Medium", "Hard"], index=1)
             types = c3.multiselect("Question types", ["MCQ", "True/False", "Short Answer"],
                                    default=["MCQ", "True/False"])
-            start = st.form_submit_button("🩺 Start Diagnostic Assessment", type="primary", use_container_width=True)
+            start = st.form_submit_button("🩺 Start Diagnostic Assessment", type="primary", width="stretch")
         if start:
             if not types:
                 st.error("Select at least one question type.")
@@ -279,7 +281,7 @@ def render_diagnostic_tab(llm_service: Any, provider_name: str, provider_info: D
                     st.rerun()
                 except Exception as exc:
                     progress.empty()
-                    st.error(f"❌ Could not create the diagnostic: {exc}")
+                    show_generation_error(exc, "the diagnostic")
     else:
         _render_answer_form(entry, attempt, llm_service)
 

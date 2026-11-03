@@ -14,9 +14,10 @@ Main Streamlit Application:
 """
 
 from __future__ import annotations
+import hashlib
 import os
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional
 import streamlit as st
 import pandas as pd
 from dotenv import load_dotenv
@@ -25,8 +26,8 @@ from dotenv import load_dotenv
 load_dotenv(override=True)
 
 from dataset import DatasetManager
-from pdf_processor import extract_text_from_pdf, prioritize_topic_passages
-from llm_service import LLMService, mask_secret
+from pdf_processor import extract_text_from_pdf
+from llm_service import LLMService
 from quiz_generator import (
     QuizGenerator,
     parse_user_prompt,
@@ -47,6 +48,7 @@ from conversational_agent import (
 import perf_metrics
 
 from answer_verifier import STATUS_LABELS as VERIFICATION_LABELS
+from ui_messages import ANSWER_KEY_NOTICE, show_generation_error
 from diagnostic_ui import render_diagnostic_tab
 from adaptive_ui import render_adaptive_tab
 
@@ -232,6 +234,10 @@ elif provider_name == "local":
             f"- **Base Model:** `{adapter_stat.get('base_model', 'Qwen/Qwen2.5-1.5B-Instruct')}`\n"
             f"- **LoRA Path:** `{adapter_stat.get('adapter_path')}`\n"
             f"- **Inference Device:** `{device_str}`\n"
+            f"- **Precision:** "
+            + ("4-bit NF4" if adapter_stat.get("load_in_4bit") else
+               ("BF16/FP16, LoRA merged in memory" if adapter_stat.get("merge_lora") else "BF16/FP16, LoRA unmerged"))
+            + "\n"
             f"- **Mode:** Zero API keys (Local PEFT)"
         )
     else:
@@ -308,6 +314,8 @@ tab_quiz, tab_diag, tab_adaptive, tab_dataset, tab_about = st.tabs([
 with tab_quiz:
     st.markdown('<div class="main-title">GenQuiz — Quiz Generation & Personalized Assessment</div>', unsafe_allow_html=True)
     st.markdown('<div class="sub-title">Upload lecture slides or research papers, describe your desired quiz in natural language, and receive grounded, adaptive assessments.</div>', unsafe_allow_html=True)
+    st.caption("**Workflow:** ① Upload a PDF below → ② generate a quiz here (form or chat), or measure what you know in "
+               "**🩺 Diagnostic Assessment** → ③ practise weak topics and track progress in **📈 Adaptive Learning**.")
 
     # 1. Input Section: Upload & Prompt
     col1, col2 = st.columns([1, 1], gap="medium")
@@ -321,12 +329,17 @@ with tab_quiz:
         )
 
         if uploaded_file is not None:
-            with st.spinner("Extracting text via PyMuPDF..."):
-                pdf_bytes = uploaded_file.read()
-                _pdf_t0 = time.perf_counter()
-                pdf_result = extract_text_from_pdf(pdf_bytes)
-                st.session_state.pdf_extraction_s = round(time.perf_counter() - _pdf_t0, 4)
-                st.session_state.extracted_pdf_data = pdf_result
+            pdf_bytes = uploaded_file.getvalue()
+            _digest = hashlib.sha256(pdf_bytes).hexdigest()
+            # Extract once per distinct upload; every other widget interaction reruns the
+            # script and previously re-parsed the PDF each time.
+            if st.session_state.get("main_pdf_digest") != _digest or st.session_state.extracted_pdf_data is None:
+                with st.spinner("Extracting text via PyMuPDF..."):
+                    _pdf_t0 = time.perf_counter()
+                    st.session_state.extracted_pdf_data = extract_text_from_pdf(pdf_bytes)
+                    st.session_state.pdf_extraction_s = round(time.perf_counter() - _pdf_t0, 4)
+                    st.session_state.main_pdf_digest = _digest
+            pdf_result = st.session_state.extracted_pdf_data
 
             # Document state isolation & change detection
             if pdf_result.get("is_valid"):
@@ -370,19 +383,19 @@ with tab_quiz:
             pending_chat_prompt = None
 
             with col_b1:
-                if st.button("🎯 5 MCQs", use_container_width=True, help="Generate 5 MCQs from the document"):
+                if st.button("🎯 5 MCQs", width="stretch", help="Generate 5 MCQs from the document"):
                     pending_chat_prompt = "Generate 5 MCQs from this document"
             with col_b2:
-                if st.button("⚡ Harder", use_container_width=True, help="Increase cognitive difficulty"):
+                if st.button("⚡ Harder", width="stretch", help="Increase cognitive difficulty"):
                     pending_chat_prompt = "Make the questions more difficult"
             with col_b3:
-                if st.button("➕ Add 3", use_container_width=True, help="Append 3 new questions"):
+                if st.button("➕ Add 3", width="stretch", help="Append 3 new questions"):
                     pending_chat_prompt = "Generate 3 additional questions"
             with col_b4:
-                if st.button("🔄 T/F Quiz", use_container_width=True, help="Convert questions to True/False format"):
+                if st.button("🔄 T/F Quiz", width="stretch", help="Convert questions to True/False format"):
                     pending_chat_prompt = "Convert questions into True/False format"
             with col_b5:
-                if st.button("🗑️ Reset", use_container_width=True, help="Reset conversation history"):
+                if st.button("🗑️ Reset", width="stretch", help="Reset conversation history"):
                     st.session_state.conversation_state = get_initial_conversation_state()
                     st.rerun()
 
@@ -495,7 +508,7 @@ with tab_quiz:
             "🚀 Generate Quiz",
             type="primary",
             disabled=not can_generate,
-            use_container_width=True
+            width="stretch"
         )
 
     if not can_generate:
@@ -655,8 +668,7 @@ with tab_quiz:
                 )
             except Exception as ex:
                 progress_container.empty()
-                err_str = str(ex)
-                st.error(f"❌ **Generation Error:** {err_str}")
+                show_generation_error(ex, "the quiz")
                 with st.expander("🛠️ Troubleshooting Tips"):
                     st.markdown("""
                     - **Document Match:** Verify that the uploaded PDF contains material covering the requested topic.
@@ -690,7 +702,7 @@ with tab_quiz:
             if _perf.get("pdf_extraction_s") is not None:
                 _rows.insert(0, {"stage": "pdf_extraction (outside total, runs on upload/rerun)", "seconds": _perf["pdf_extraction_s"], "calls": 1, "pct_of_total": None})
             _rows.append({"stage": "unaccounted (UI callbacks, glue code)", "seconds": _perf.get("unaccounted_s", 0.0), "calls": None, "pct_of_total": None})
-            st.dataframe(pd.DataFrame(_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(_rows), width="stretch", hide_index=True)
             _extra = {k: v for k, v in _perf.get("wall", {}).items()}
             _extra.update({k: v for k, v in _counters.items() if k not in ("retry_attempts", "parallel_micro_batches")})
             for _k in ("lora_merged", "lora_merge_s", "lora_merge_error", "peak_gpu_allocated_mb", "peak_gpu_reserved_mb", "gpu_name", "error_type", "post_validation_rejected", "cloud_finish_reason"):
@@ -863,7 +875,7 @@ with tab_quiz:
                         if sa_text:
                             st.session_state.user_answers[q.question_id] = sa_text
 
-            submit_quiz = st.form_submit_button("✅ Submit Answers & Evaluate", type="primary", use_container_width=True)
+            submit_quiz = st.form_submit_button("✅ Submit Answers & Evaluate", type="primary", width="stretch")
 
         if submit_quiz:
             with st.spinner("Evaluating responses using semantic assessment rubric..."):
@@ -891,6 +903,8 @@ with tab_quiz:
             col_b1.metric("Earned Score", f"{pts:.1f} / {tot:.1f} pts")
             col_b2.metric("Percentage", f"{pct:.1f}%", delta="Passing (≥60%)" if eval_data["passed"] else "Below passing", delta_color="normal" if eval_data["passed"] else "inverse")
             col_b3.metric("Assessment Status", status_label)
+
+        st.caption(ANSWER_KEY_NOTICE)
 
         # Performance breakdown tabs
         res_tab1, res_tab2 = st.tabs(["📋 Question-by-Question Solutions & Feedback", "🧠 Cognitive Mastery & Adaptive Guidance"])
@@ -938,7 +952,7 @@ with tab_quiz:
         with res_tab2:
             st.markdown("#### Topic Mastery Analysis")
             topic_df = pd.DataFrame(eval_data["topic_summary"])
-            st.dataframe(topic_df, use_container_width=True, hide_index=True)
+            st.dataframe(topic_df, width="stretch", hide_index=True)
 
             col_ad1, col_ad2 = st.columns(2)
             with col_ad1:
@@ -966,20 +980,26 @@ with tab_quiz:
 
             col_action1, col_action2 = st.columns([1, 1])
             with col_action1:
-                if st.button("🔄 Generate Targeted Quiz on Weak Topics", type="primary", use_container_width=True):
+                if st.button("🔄 Generate Targeted Quiz on Weak Topics", type="primary", width="stretch"):
                     st.session_state.prompt_input = adapt["suggested_prompt"]
                     st.session_state.quiz = None
                     st.session_state.evaluation = None
                     st.rerun()
 
             with col_action2:
-                pdf_bytes = generate_assessment_pdf(st.session_state.quiz, eval_data)
+                # Build the report once per evaluation rather than on every rerun
+                _cached_report = st.session_state.get("report_pdf_cache") or {}
+                if _cached_report.get("eval_id") != id(eval_data):
+                    _cached_report = {"eval_id": id(eval_data),
+                                      "bytes": generate_assessment_pdf(st.session_state.quiz, eval_data)}
+                    st.session_state.report_pdf_cache = _cached_report
+                pdf_bytes = _cached_report["bytes"]
                 st.download_button(
                     label="📥 Download Assessment Report (PDF)",
                     data=pdf_bytes,
                     file_name="GenQuiz_Assessment_Report.pdf",
                     mime="application/pdf",
-                    use_container_width=True
+                    width="stretch"
                 )
 
 
@@ -1062,7 +1082,7 @@ with tab_dataset:
     st.caption(f"Showing {len(filtered_df)} of {len(dm.df)} verified records")
     st.dataframe(
         filtered_df[["question_id", "topic", "question", "question_type", "correct_answer", "difficulty", "bloom_level"]],
-        use_container_width=True,
+        width="stretch",
         hide_index=True
     )
 
@@ -1094,14 +1114,14 @@ with tab_dataset:
             data=md_report,
             file_name="dataset_validation_report.md",
             mime="text/markdown",
-            use_container_width=True
+            width="stretch"
         )
         st.download_button(
             label="📥 Download Dataset CSV",
             data=dm.df.to_csv(index=False),
             file_name="genquiz_dataset.csv",
             mime="text/csv",
-            use_container_width=True
+            width="stretch"
         )
 
 

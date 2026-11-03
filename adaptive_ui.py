@@ -23,6 +23,7 @@ from adaptive import (
 from diagnostic import get_document_store, new_attempt
 from diagnostic_ui import _render_answer_form, _render_dashboard
 from quiz_generator import QuizGenerator
+from ui_messages import show_generation_error
 
 _PROGRESS_COLORS = {"Diagnostic": "#94a3b8", "Latest": "#2563eb"}
 
@@ -68,17 +69,18 @@ def _render_progress(entry: Dict[str, Any], topics: list) -> None:
     c3.metric("Diagnostic attempts", p["diagnostic_attempts"])
     c4.metric("Practice attempts", p["adaptive_attempts"])
     st.caption("Overall scores of different quizzes cover different topics and difficulty; "
-               "the topic table below is the like-for-like comparison.")
+               "the topic table below is the like-for-like comparison. Progress is measured against "
+               "AI-generated answer keys, which can occasionally be wrong.")
 
     chart = _progress_chart(p["topics"])
     if chart is not None:
-        st.altair_chart(chart, use_container_width=True)
+        st.altair_chart(chart, width="stretch")
     table = pd.DataFrame([{
         "Topic": r["topic"], "Diagnostic": _fmt_pct(r["diagnostic"]), "Latest": _fmt_pct(r["latest"]),
         "Change": "—" if r["change"] is None else f"{r['change']:+.0f} pp",
         "Attempts": r["attempts"], "Progress": r["progress"],
     } for r in p["topics"]])
-    st.dataframe(table, use_container_width=True, hide_index=True)
+    st.dataframe(table, width="stretch", hide_index=True)
 
     col_a, col_b = st.columns(2)
     with col_a:
@@ -91,7 +93,7 @@ def _render_progress(entry: Dict[str, Any], topics: list) -> None:
 
     with st.expander(f"🗂️ Learning history ({len(p['history'])} attempts)"):
         if p["history"]:
-            st.dataframe(pd.DataFrame(p["history"]), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(p["history"]), width="stretch", hide_index=True)
         else:
             st.caption("No completed attempts yet.")
 
@@ -129,7 +131,7 @@ def render_adaptive_tab(llm_service: Any, provider_name: str, provider_info: Dic
         st.dataframe(pd.DataFrame([{
             "Topic": r["topic"], "Pages": ", ".join(map(str, r["pages"])) or "—",
             "Questions answered": r["questions"], "Latest accuracy": _fmt_pct(r["accuracy"]), "Status": r["status"],
-        } for r in ranked]), use_container_width=True, hide_index=True)
+        } for r in ranked]), width="stretch", hide_index=True)
         if any(not r["sufficient"] and r["level"] for r in ranked):
             st.caption("*Tentative* = fewer than 2 answered questions on that topic.")
 
@@ -155,7 +157,7 @@ def render_adaptive_tab(llm_service: Any, provider_name: str, provider_info: Dic
                                    default=["MCQ", "True/False"])
             if rationale:
                 st.caption(f"Recommended difficulty **{rec_diff}**: {rationale}")
-            go = st.form_submit_button("🎯 Generate Adaptive Quiz", type="primary", use_container_width=True)
+            go = st.form_submit_button("🎯 Generate Adaptive Quiz", type="primary", width="stretch")
 
         if go:
             plan = plan_adaptive_quiz(selected, int(n))
@@ -194,7 +196,7 @@ def render_adaptive_tab(llm_service: Any, provider_name: str, provider_info: Dic
                     st.rerun()
                 except Exception as exc:
                     progress.empty()
-                    st.error(f"❌ Could not create the practice quiz: {exc}")
+                    show_generation_error(exc, "the practice quiz")
     else:
         st.markdown("#### 2. Practice quiz on: " + ", ".join(attempt["settings"].get("topics", [])))
         for notice in st.session_state.get("adaptive_notices") or []:

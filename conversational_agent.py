@@ -30,7 +30,7 @@ from quiz_generator import (
     format_question_source_label,
     extract_grounding_summary_data,
 )
-from local_model_service import are_questions_duplicate, normalize_question_for_dedup
+from local_model_service import are_questions_duplicate
 from pdf_processor import prioritize_topic_passages
 
 

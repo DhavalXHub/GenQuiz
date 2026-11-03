@@ -14,7 +14,7 @@ import os
 import re
 from typing import List, Dict, Any, Optional
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 VALID_QUESTION_TYPES = {"MCQ", "True/False", "Short Answer", "Fill in the Blank"}
 VALID_DIFFICULTIES = {"Easy", "Medium", "Hard"}
