@@ -13,7 +13,9 @@ Main Streamlit Application:
 - PDF Assessment Report Export (ReportLab)
 """
 
+from __future__ import annotations
 import os
+from typing import Any, Dict, List, Optional, Tuple
 import streamlit as st
 import pandas as pd
 from dotenv import load_dotenv
@@ -24,9 +26,23 @@ load_dotenv(override=True)
 from dataset import DatasetManager
 from pdf_processor import extract_text_from_pdf, prioritize_topic_passages
 from llm_service import LLMService, mask_secret
-from quiz_generator import QuizGenerator, parse_user_prompt, GeneratedQuiz, TopicMismatchError
+from quiz_generator import (
+    QuizGenerator,
+    parse_user_prompt,
+    GeneratedQuiz,
+    TopicMismatchError,
+    format_question_source_label,
+    extract_grounding_summary_data,
+)
 from quiz_evaluator import QuizEvaluator
 from export_utils import generate_assessment_pdf
+from conversational_agent import (
+    get_initial_conversation_state,
+    bound_conversation_history,
+    compute_document_fingerprint,
+    handle_document_change,
+    handle_conversational_turn,
+)
 
 # Streamlit Page Setup
 st.set_page_config(
@@ -127,6 +143,9 @@ if "prompt_input" not in st.session_state:
         "Include 3 MCQs and 2 short-answer questions. "
         "Use medium difficulty and provide correct answers and explanations."
     )
+
+if "conversation_state" not in st.session_state:
+    st.session_state.conversation_state = get_initial_conversation_state()
 
 
 # ==============================================================================
@@ -290,6 +309,20 @@ with tab_quiz:
                 pdf_result = extract_text_from_pdf(pdf_bytes)
                 st.session_state.extracted_pdf_data = pdf_result
 
+            # Document state isolation & change detection
+            if pdf_result.get("is_valid"):
+                doc_fp = compute_document_fingerprint(pdf_result, uploaded_file.name)
+                doc_changed = handle_document_change(
+                    st.session_state.conversation_state,
+                    doc_fp,
+                    uploaded_file.name,
+                )
+                if doc_changed:
+                    # Cleanly isolate state: reset quiz and evaluation from previous document
+                    st.session_state.quiz = None
+                    st.session_state.evaluation = None
+                    st.session_state.user_answers = {}
+
             if not pdf_result["is_valid"]:
                 st.error(f"⚠️ {pdf_result['error_message']}")
             else:
@@ -303,28 +336,113 @@ with tab_quiz:
             st.info("💡 Quick Demo Tip: You can test using the sample PDF at `D:\\GenQuiz\\sample_documents\\attention_and_transformers.pdf`.")
 
     with col2:
-        st.markdown("#### 2. Natural-Language Instructions")
-        prompt_val = st.text_area(
-            "Enter your quiz specifications:",
-            value=st.session_state.prompt_input,
-            height=130,
-            help="Specify question count, topic focus, question types (MCQ, True/False, Short Answer), and difficulty."
-        )
-        st.session_state.prompt_input = prompt_val
+        st.markdown("#### 2. Quiz Specifications & Interaction")
+        gen_tab_chat, gen_tab_form = st.tabs(["💬 Conversational Assistant", "📝 Classic Prompt Form"])
 
-        # Prompt parser preview
-        parsed_preview = parse_user_prompt(prompt_val)
-        col_p1, col_p2, col_p3 = st.columns(3)
-        col_p1.metric("Questions", parsed_preview["count"])
-        col_p2.metric("Difficulty", parsed_preview["difficulty"])
-        col_p3.metric("Topic Focus", parsed_preview["topic"][:14] + ("..." if len(parsed_preview["topic"]) > 14 else ""))
+        with gen_tab_chat:
+            # Scrollable chat message container
+            with st.container(height=360):
+                for msg in st.session_state.conversation_state.get("messages", []):
+                    with st.chat_message(msg["role"]):
+                        st.markdown(msg["content"])
 
-        if parsed_preview.get("type_counts"):
-            counts_summary = ", ".join([f"{v} {k}" for k, v in parsed_preview["type_counts"].items()])
-            st.caption(f"🎯 Requested Type Breakdown: **{counts_summary}**")
+            # Quick action prompt shortcuts
+            col_b1, col_b2, col_b3, col_b4, col_b5 = st.columns([1, 1, 1, 1, 0.8])
+            pending_chat_prompt = None
 
-        if parsed_preview["defaults_applied"]:
-            st.caption(f"Applied defaults for unspecified fields: {', '.join(parsed_preview['defaults_applied'])}")
+            with col_b1:
+                if st.button("🎯 5 MCQs", use_container_width=True, help="Generate 5 MCQs from the document"):
+                    pending_chat_prompt = "Generate 5 MCQs from this document"
+            with col_b2:
+                if st.button("⚡ Harder", use_container_width=True, help="Increase cognitive difficulty"):
+                    pending_chat_prompt = "Make the questions more difficult"
+            with col_b3:
+                if st.button("➕ Add 3", use_container_width=True, help="Append 3 new questions"):
+                    pending_chat_prompt = "Generate 3 additional questions"
+            with col_b4:
+                if st.button("🔄 T/F Quiz", use_container_width=True, help="Convert questions to True/False format"):
+                    pending_chat_prompt = "Convert questions into True/False format"
+            with col_b5:
+                if st.button("🗑️ Reset", use_container_width=True, help="Reset conversation history"):
+                    st.session_state.conversation_state = get_initial_conversation_state()
+                    st.rerun()
+
+            chat_input_val = st.chat_input("Ask GenQuiz to create, refine, explain, or expand...")
+            if chat_input_val:
+                pending_chat_prompt = chat_input_val
+
+            if pending_chat_prompt:
+                is_demo_mode = (
+                    provider_name == "demo"
+                    or not provider_info["is_configured"]
+                    or ("Demo Mode" in st.session_state.get("generation_mode_radio", ""))
+                )
+                generator = QuizGenerator(st.session_state.dataset_manager, llm_service)
+
+                chat_status = st.empty()
+                with chat_status.status("Processing your conversational request...", expanded=True) as status:
+                    def chat_progress(current=0, total=0, msg="", stage="progress", **extra):
+                        status.write(f"⚡ {stage.title()}: {msg}")
+
+                    assistant_msg, updated_quiz = handle_conversational_turn(
+                        user_message=pending_chat_prompt,
+                        conv_state=st.session_state.conversation_state,
+                        generator=generator,
+                        pdf_data=st.session_state.extracted_pdf_data,
+                        current_quiz=st.session_state.quiz,
+                        progress_callback=chat_progress,
+                        force_demo=is_demo_mode,
+                    )
+                    status.update(label="Complete!", state="complete", expanded=False)
+
+                chat_status.empty()
+
+                if updated_quiz is not None and updated_quiz is not st.session_state.quiz:
+                    last_intent = st.session_state.conversation_state.get("last_intent")
+                    if last_intent == "add_questions":
+                        st.session_state.quiz = updated_quiz
+                        st.session_state.evaluation = None
+                    else:
+                        st.session_state.quiz = updated_quiz
+                        st.session_state.evaluation = None
+                        st.session_state.user_answers = {}
+
+                    # Synchronize prompt specifications with updated quiz
+                    actual_q_count = len(updated_quiz.questions)
+                    st.session_state.conversation_state["target_count"] = actual_q_count
+                    st.session_state.prompt_input = (
+                        f"Generate {actual_q_count} questions about {updated_quiz.topic}. "
+                        f"Use {updated_quiz.difficulty} difficulty."
+                    )
+
+                st.rerun()
+
+        with gen_tab_form:
+            prompt_val = st.text_area(
+                "Enter your quiz specifications:",
+                key="prompt_input",
+                height=130,
+                help="Specify question count, topic focus, question types (MCQ, True/False, Short Answer), and difficulty."
+            )
+
+            # Prompt parser preview
+            parsed_preview = parse_user_prompt(prompt_val)
+            col_p1, col_p2, col_p3 = st.columns(3)
+            preview_count = parsed_preview["count"]
+            if st.session_state.quiz is not None and len(st.session_state.quiz.questions) > 0 and "count=5" in parsed_preview.get("defaults_applied", []):
+                preview_count = len(st.session_state.quiz.questions)
+            col_p1.metric("Questions", preview_count)
+            col_p2.metric("Difficulty", parsed_preview["difficulty"])
+            col_p3.metric("Topic Focus", parsed_preview["topic"][:14] + ("..." if len(parsed_preview["topic"]) > 14 else ""))
+
+            if parsed_preview.get("type_counts"):
+                counts_summary = ", ".join([f"{v} {k}" for k, v in parsed_preview["type_counts"].items()])
+                st.caption(f"🎯 Requested Type Breakdown: **{counts_summary}**")
+
+            if parsed_preview["defaults_applied"]:
+                st.caption(f"Applied defaults for unspecified fields: {', '.join(parsed_preview['defaults_applied'])}")
+
+            st.caption("ℹ️ Configure specifications above, then choose your engine below and click **🚀 Generate Quiz**.")
 
     # 2. Execution Mode Selection & Generation
     st.markdown("---")
@@ -341,15 +459,17 @@ with tab_quiz:
             "Choose Generation Mode:",
             options=mode_options,
             index=default_idx,
-            horizontal=True
+            horizontal=True,
+            key="generation_mode_radio",
         )
-        is_live_requested = "Live Generation" in selected_mode_label
+        is_live_requested = ("Live Generation" in selected_mode_label) and (provider_name != "demo")
 
     with col_mode2:
-        can_generate = (
+        has_valid_pdf = (
             st.session_state.extracted_pdf_data is not None and 
-            st.session_state.extracted_pdf_data["is_valid"]
+            bool(st.session_state.extracted_pdf_data.get("is_valid", False))
         )
+        can_generate = has_valid_pdf or (not is_live_requested)
         generate_clicked = st.button(
             "🚀 Generate Quiz",
             type="primary",
@@ -386,9 +506,86 @@ with tab_quiz:
         generator = QuizGenerator(st.session_state.dataset_manager, llm_service)
         run_force_demo = (not is_live_requested)
 
-        progress_info = st.empty()
-        def ui_progress(batch_num: int, total_batches: int, msg: str):
-            progress_info.info(f"⚡ **{msg}**")
+        progress_container = st.container()
+        progress_bar = progress_container.progress(0, text="Initializing quiz generation...")
+        progress_status = progress_container.empty()
+        progress_metrics = progress_container.empty()
+
+        # Track progress state
+        progress_tracker = {
+            "succeeded": 0,
+            "failed": 0,
+            "retries": 0,
+            "current_batch": 1,
+            "total_batches": 1,
+            "batch_count": 0,
+        }
+
+        def ui_progress(
+            current: int = 0,
+            total: int = 0,
+            msg: str = "",
+            stage: str = "progress",
+            **extra: Any,
+        ) -> None:
+            try:
+                # Update tracker counts
+                if stage == "batch":
+                    progress_tracker["current_batch"] = extra.get("batch_num", current)
+                    progress_tracker["total_batches"] = extra.get("total_batches", total)
+                    progress_tracker["batch_count"] = extra.get("batch_count", 0)
+                elif stage == "validated":
+                    progress_tracker["succeeded"] += 1
+                elif stage == "retry":
+                    progress_tracker["retries"] += 1
+                elif stage == "failed":
+                    progress_tracker["failed"] += 1
+                elif stage == "summary":
+                    if "succeeded" in extra:
+                        progress_tracker["succeeded"] = extra["succeeded"]
+
+                # Safe completion ratio (0.0 to 1.0)
+                pct = 0.0
+                if total > 0:
+                    pct = max(0.0, min(1.0, float(current) / float(total)))
+
+                # Stage badge representation
+                stage_labels = {
+                    "question": "⚙️ Generating",
+                    "retry": "🔄 Retrying",
+                    "validated": "✅ Validated",
+                    "failed": "⚠️ Failed",
+                    "batch": "📦 Batch In Progress",
+                    "generating": "🌐 Requesting LLM",
+                    "validating": "🔍 Validating Schema",
+                    "demo": "💾 Retrieving Dataset",
+                    "summary": "🎉 Finalizing",
+                }
+                stage_badge = stage_labels.get(stage, "⚡ Progress")
+
+                progress_bar.progress(pct, text=f"{stage_badge} — {msg}")
+
+                # Compact status and metrics row if multi-question/multi-batch
+                b_info = ""
+                if progress_tracker["total_batches"] > 1:
+                    b_info = f"**Batch:** `{progress_tracker['current_batch']}/{progress_tracker['total_batches']}` &nbsp;|&nbsp; "
+
+                m_parts = []
+                if progress_tracker["succeeded"] > 0:
+                    m_parts.append(f"✅ Succeeded: **{progress_tracker['succeeded']}**")
+                if progress_tracker["retries"] > 0:
+                    m_parts.append(f"🔄 Retries: **{progress_tracker['retries']}**")
+                if progress_tracker["failed"] > 0:
+                    m_parts.append(f"⚠️ Failed: **{progress_tracker['failed']}**")
+
+                m_str = (" &nbsp;|&nbsp; ".join(m_parts)) if m_parts else ""
+                metrics_text = f"{b_info}{m_str}".strip(" &nbsp;|&nbsp; ")
+                if metrics_text:
+                    progress_metrics.caption(metrics_text)
+
+            except Exception:
+                # Progress UI errors must never break quiz generation
+                pass
 
         with st.spinner("Analyzing document, matching topic-relevant passages, and formulating questions..."):
             try:
@@ -398,12 +595,32 @@ with tab_quiz:
                     force_demo=run_force_demo,
                     progress_callback=ui_progress,
                 )
-                progress_info.empty()
+                progress_container.empty()
                 st.session_state.quiz = generated_quiz
                 st.session_state.evaluation = None
                 st.session_state.user_answers = {}
-                st.success("🎉 Quiz formulated and validated successfully!")
+                if "conversation_state" in st.session_state:
+                    st.session_state.conversation_state["current_topic"] = generated_quiz.topic
+                    st.session_state.conversation_state["current_difficulty"] = generated_quiz.difficulty
+                    st.session_state.conversation_state["target_count"] = len(generated_quiz.questions)
+
+                target_count_req = parsed_preview["count"]
+                actual_count = len(generated_quiz.questions)
+                if actual_count < target_count_req:
+                    st.warning(
+                        f"⚠️ **Partial Quiz Delivery**: Successfully generated and validated **{actual_count} of {target_count_req}** "
+                        f"requested questions. Some questions could not be formulated or validated against the source context."
+                    )
+                else:
+                    st.success(f"🎉 Quiz formulated and validated successfully! ({actual_count} questions)")
+
+                if generated_quiz.validation_notes:
+                    with st.expander("ℹ️ Generation & Validation Notes", expanded=False):
+                        for note in generated_quiz.validation_notes:
+                            st.markdown(f"- {note}")
+
             except TopicMismatchError as tme:
+                progress_container.empty()
                 st.error(
                     f"⚠️ **Topic Mismatch Detected!**\n\n"
                     f"{tme.warning}\n\n"
@@ -415,7 +632,16 @@ with tab_quiz:
                     "3. **Use Demo Mode:** Select 'Demo Mode' in the sidebar to view verified seed dataset questions on this topic without PDF grounding."
                 )
             except Exception as ex:
-                st.error(f"Generation error: {str(ex)}")
+                progress_container.empty()
+                err_str = str(ex)
+                st.error(f"❌ **Generation Error:** {err_str}")
+                with st.expander("🛠️ Troubleshooting Tips"):
+                    st.markdown("""
+                    - **Document Match:** Verify that the uploaded PDF contains material covering the requested topic.
+                    - **API Key:** If using Groq or OpenAI, verify that the key entered in the sidebar is valid and has remaining quota.
+                    - **Local Model:** Confirm that `fine_tuned_adapter/` is present if using the local model.
+                    - **Demo Mode:** You can switch to **Demo Mode** to test the system with verified dataset questions without API credentials.
+                    """)
 
     # 3. Quiz Player Section (Native Streamlit Containers for Perfect Theme Contrast)
     if st.session_state.quiz is not None:
@@ -463,6 +689,58 @@ with tab_quiz:
         if quiz.topic_warning:
             st.warning(f"⚠️ **Topic Coverage Notice:** {quiz.topic_warning}")
 
+        # Document Grounding & Coverage Summary
+        summary_data = extract_grounding_summary_data(quiz)
+        with st.expander("📍 Document Grounding & Coverage Summary", expanded=False):
+            st.caption(f"ℹ️ *{summary_data['notice']}*")
+
+            col_g1, col_g2 = st.columns([1, 1], gap="medium")
+
+            with col_g1:
+                st.markdown("##### 📑 Selected Document Sections")
+                if summary_data["selected_sections"]:
+                    sec_tags = " &nbsp;•&nbsp; ".join(f"`{s}`" for s in summary_data["selected_sections"])
+                    st.markdown(f"**Tracked Sections ({len(summary_data['selected_sections'])}):**\n\n{sec_tags}")
+                elif summary_data["is_demo_mode"]:
+                    st.caption("Not applicable — Demo Mode loads prewritten dataset records.")
+                else:
+                    st.caption("No specific section headings detected; continuous context utilized.")
+
+                st.markdown("##### 📄 Source Pages")
+                st.markdown(f"**Source Pages:** {summary_data['page_summary']}")
+
+            with col_g2:
+                st.markdown("##### 🎯 Topic & Subtopic Coverage")
+                if summary_data["coverage_items"]:
+                    for item in summary_data["coverage_items"]:
+                        st_raw = item["status"]
+                        if st_raw == "Strong":
+                            st_badge = "🟢 Strong"
+                        elif st_raw == "Moderate":
+                            st_badge = "🟡 Moderate"
+                        else:
+                            st_badge = "🔴 Insufficient"
+
+                        m_cnt = item["match_count"]
+                        pgs = item["matching_pages"]
+                        pg_note = f" (Pages: {', '.join(str(p) for p in pgs)})" if pgs else ""
+                        st.markdown(f"- **{item['topic']}**: {st_badge} — *{m_cnt} match(es)*{pg_note}")
+                else:
+                    st.markdown(f"**Primary Topic:** `{quiz.topic}`")
+                    if summary_data["is_demo_mode"]:
+                        st.caption("Coverage evaluated against verified seed dataset.")
+                    else:
+                        st.caption("General document context coverage applied.")
+
+                if summary_data["missing_topics"]:
+                    st.warning(f"⚠️ **Missing / Uncovered Subtopics:** {', '.join(summary_data['missing_topics'])}")
+                elif summary_data["coverage_items"]:
+                    st.success("✅ **All requested subtopics covered in source material.**")
+
+            st.markdown("---")
+            st.markdown("##### 🔍 Context Selection Method")
+            st.caption(summary_data["context_method"])
+
         # Quiz Header Metadata
         col_q1, col_q2 = st.columns([3, 1])
         with col_q1:
@@ -476,9 +754,13 @@ with tab_quiz:
             for i, q in enumerate(quiz.questions, 1):
                 # Native container ensures 100% theme-adaptive contrast in both Dark and Light modes
                 with st.container(border=True):
-                    col_card_hdr1, col_card_hdr2 = st.columns([4, 1])
+                    source_label = format_question_source_label(q.source_page, q.source_section)
+
+                    col_card_hdr1, col_card_hdr2 = st.columns([3, 1])
                     with col_card_hdr1:
                         st.markdown(f"##### Question {i} &nbsp;•&nbsp; `{q.question_type}` &nbsp;•&nbsp; *{q.difficulty}*")
+                        if source_label:
+                            st.caption(f"📍 **Source:** `{source_label}`")
                     with col_card_hdr2:
                         if q.is_saved_dataset:
                             st.caption("💾 Saved CSV Item")
@@ -585,7 +867,12 @@ with tab_quiz:
                             st.markdown(f"⚠️ *Key concepts missed:* {', '.join(miss_concepts)}")
 
                     st.info(f"💡 **Document Explanation:** {item['explanation']}")
-                    st.caption(f"Evaluator: {item.get('evaluator_label')} &nbsp;|&nbsp; Target Difficulty: {item['difficulty']}")
+                    src_label = format_question_source_label(item.get("source_page"), item.get("source_section"))
+
+                    if src_label:
+                        st.caption(f"📍 **Source:** `{src_label}` &nbsp;|&nbsp; Evaluator: {item.get('evaluator_label')} &nbsp;|&nbsp; Target Difficulty: {item['difficulty']}")
+                    else:
+                        st.caption(f"Evaluator: {item.get('evaluator_label')} &nbsp;|&nbsp; Target Difficulty: {item['difficulty']}")
 
         with res_tab2:
             st.markdown("#### Topic Mastery Analysis")

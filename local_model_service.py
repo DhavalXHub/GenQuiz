@@ -15,6 +15,8 @@ import os
 import sys
 import json
 import re
+import math
+import inspect
 from typing import Dict, Any, List, Optional, Tuple
 
 # Candidate paths for the exported LoRA adapter
@@ -27,8 +29,84 @@ CANDIDATE_ADAPTER_PATHS = [
 DEFAULT_BASE_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 LOCAL_MAX_INPUT_TOKENS = 2048
 LOCAL_MAX_NEW_TOKENS = 512
-LOCAL_MAX_QUESTIONS = 8
+LOCAL_MAX_QUESTIONS = 8  # Safe per-batch generation limit
+PARALLEL_MICRO_BATCH_SIZE = 4  # Parallel question generation batch size on GPU
+MAX_SUPPORTED_QUESTIONS = 50  # Maximum overall quiz size
+MAX_QUIZ_QUESTIONS = MAX_SUPPORTED_QUESTIONS
 LOCAL_MAX_RETRIES = 2
+DEFAULT_MIN_SUCCESS_RATIO = 0.5  # Accept partial delivery if at least 50% of questions succeed
+
+TYPE_MAX_NEW_TOKENS = {
+    "MCQ": 240,
+    "True/False": 160,
+    "Short Answer": 180,
+}
+
+
+def get_type_max_new_tokens(qtype: str, custom_limit: Optional[int] = None) -> int:
+    """Return type-calibrated max_new_tokens to prevent runaway autoregressive generation."""
+    default_limit = TYPE_MAX_NEW_TOKENS.get(qtype, 220)
+    if custom_limit is not None and custom_limit < default_limit:
+        return custom_limit
+    return default_limit
+
+
+def get_min_success_ratio(custom_ratio: Optional[float] = None) -> float:
+    """
+    Returns the minimum fraction of requested questions (e.g. 0.5 for 50%)
+    that must successfully generate and validate for a quiz run to be accepted.
+    Priority: custom argument > LOCAL_MIN_SUCCESS_RATIO env var > DEFAULT_MIN_SUCCESS_RATIO.
+    """
+    if custom_ratio is not None:
+        try:
+            val = float(custom_ratio)
+            return max(0.0, min(1.0, val))
+        except (ValueError, TypeError):
+            pass
+    env_val = os.getenv("LOCAL_MIN_SUCCESS_RATIO", "").strip()
+    if env_val:
+        try:
+            val = float(env_val)
+            return max(0.0, min(1.0, val))
+        except ValueError:
+            pass
+    return DEFAULT_MIN_SUCCESS_RATIO
+
+
+def _safe_progress_callback(
+    callback: Optional[Any],
+    current: int,
+    total: int,
+    message: str,
+    stage: str = "progress",
+    **extra: Any,
+) -> None:
+    """
+    Safely invoke progress callback without crashing generation.
+    Supports callbacks accepting (current, total, message, stage=..., **extra)
+    as well as standard 3-positional argument callbacks (current, total, message).
+    """
+    if callback is None or not callable(callback):
+        return
+
+    try:
+        try:
+            sig = inspect.signature(callback)
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            has_stage = "stage" in sig.parameters
+            if accepts_kwargs:
+                callback(current, total, message, stage=stage, **extra)
+            elif has_stage:
+                callback(current, total, message, stage=stage)
+            else:
+                callback(current, total, message)
+        except (ValueError, TypeError):
+            callback(current, total, message)
+    except Exception:
+        # Never let progress callback errors crash generation
+        pass
 
 # ---------------------------------------------------------------------------
 # Placeholder / stub detection constants
@@ -77,8 +155,13 @@ def _clear_cuda_cache() -> None:
 def _model_input_device(model):
     """Find the device on which model inputs should be placed."""
     try:
-        return next(model.parameters()).device
-    except (AttributeError, StopIteration):
+        dev = next(model.parameters()).device
+        if isinstance(dev, torch.device):
+            return dev
+        if isinstance(dev, str) and (dev.startswith("cuda") or dev == "cpu"):
+            return dev
+        return "cpu"
+    except (AttributeError, StopIteration, Exception):
         return "cpu"
 
 
@@ -423,14 +506,17 @@ def get_adapter_status(custom_path: Optional[str] = None) -> Dict[str, Any]:
         except Exception:
             pass
 
+        is_4bit = is_4bit_quantization_enabled()
+        mode_str = "4-bit NF4 Quantized" if is_4bit else "BF16/FP16"
         return {
             "is_available": True,
             "has_weights": has_weights,
             "adapter_path": resolved,
             "base_model": base_model_name,
+            "load_in_4bit": is_4bit,
             "message": (
                 f"Fine-tuned LoRA adapter detected at '{resolved}' "
-                f"(Base: {base_model_name})"
+                f"(Base: {base_model_name}, Mode: {mode_str})"
             ),
         }
     else:
@@ -440,6 +526,7 @@ def get_adapter_status(custom_path: Optional[str] = None) -> Dict[str, Any]:
             "has_weights": False,
             "adapter_path": target_path,
             "base_model": DEFAULT_BASE_MODEL,
+            "load_in_4bit": is_4bit_quantization_enabled(),
             "message": (
                 f"LoRA adapter weights not found at '{target_path}'.\n"
                 "Please run 'GenQuiz_FineTuning.ipynb' in Google Colab (free T4 GPU), "
@@ -449,11 +536,32 @@ def get_adapter_status(custom_path: Optional[str] = None) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Quantization helpers
+# ---------------------------------------------------------------------------
+
+def is_4bit_quantization_enabled() -> bool:
+    """
+    Return True if 4-bit NF4 quantization is enabled via LOCAL_LOAD_IN_4BIT env var.
+    Preserves existing BF16/FP16 default behaviour unless explicitly set to truthy.
+    """
+    val = os.getenv("LOCAL_LOAD_IN_4BIT", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+# ---------------------------------------------------------------------------
 # Model loading
 # ---------------------------------------------------------------------------
 
-def _load_model_and_tokenizer(base_model_name: str, adapter_path: str):
-    """Internal loader: attaches the LoRA adapter to the base causal LM."""
+def _load_model_and_tokenizer(
+    base_model_name: str,
+    adapter_path: str,
+    load_in_4bit: bool = False,
+):
+    """
+    Internal loader: attaches the LoRA adapter to the base causal LM.
+    Supports optional 4-bit NF4 quantization via BitsAndBytesConfig when load_in_4bit=True.
+    Preserves default BF16/FP16 precision when load_in_4bit=False.
+    """
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from peft import PeftModel
@@ -477,15 +585,59 @@ def _load_model_and_tokenizer(base_model_name: str, adapter_path: str):
     tokenizer.padding_side = "right"
 
     # ── Base model ───────────────────────────────────────────────────────────
-    base_model = AutoModelForCausalLM.from_pretrained(
-        base_model_name,
-        dtype=dtype,
-        device_map="auto" if device == "cuda" else None,
-        trust_remote_code=True,
-    )
+    quant_config = None
+    if load_in_4bit:
+        if device != "cuda":
+            raise RuntimeError(
+                "LOCAL_QUANTIZATION_ERROR: 4-bit NF4 quantization requires a CUDA GPU, "
+                "but CUDA is not available in the current environment."
+            )
+        try:
+            from transformers import BitsAndBytesConfig
+            import bitsandbytes
+        except ImportError as exc:
+            raise RuntimeError(
+                f"LOCAL_QUANTIZATION_ERROR: bitsandbytes is required for 4-bit NF4 quantization: {exc}"
+            )
+
+        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        quant_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+
+    try:
+        if quant_config is not None:
+            base_model = AutoModelForCausalLM.from_pretrained(
+                base_model_name,
+                quantization_config=quant_config,
+                device_map="auto",
+                trust_remote_code=True,
+            )
+        else:
+            base_model = AutoModelForCausalLM.from_pretrained(
+                base_model_name,
+                dtype=dtype,
+                device_map="auto" if device == "cuda" else None,
+                trust_remote_code=True,
+            )
+    except Exception as exc:
+        if quant_config is not None:
+            raise RuntimeError(
+                f"LOCAL_QUANTIZATION_LOAD_ERROR: Failed to load base model '{base_model_name}' "
+                f"with 4-bit NF4 quantization: {exc}"
+            )
+        raise
 
     # ── LoRA adapter ─────────────────────────────────────────────────────────
-    model = PeftModel.from_pretrained(base_model, adapter_path)
+    try:
+        model = PeftModel.from_pretrained(base_model, adapter_path)
+    except Exception as exc:
+        raise RuntimeError(
+            f"LOCAL_ADAPTER_LOAD_ERROR: Failed to attach LoRA adapter from '{adapter_path}': {exc}"
+        )
     model.eval()
 
     if device == "cpu":
@@ -497,10 +649,16 @@ def _load_model_and_tokenizer(base_model_name: str, adapter_path: str):
 def load_cached_peft_model(
     base_model_name: Optional[str] = None,
     adapter_path: Optional[str] = None,
+    load_in_4bit: Optional[bool] = None,
 ):
     """
     Loads and caches the fine-tuned model and tokenizer in memory.
     Uses st.cache_resource under Streamlit; module-level dict otherwise.
+
+    Quantization mode is determined by:
+    1. Explicit load_in_4bit argument if provided (True or False).
+    2. LOCAL_LOAD_IN_4BIT environment variable ('1', 'true', 'yes', 'on').
+    3. Defaults to False (preserving existing BF16/FP16 behavior).
     """
     resolved_path = resolve_adapter_path(adapter_path)
     if not resolved_path:
@@ -518,23 +676,25 @@ def load_cached_peft_model(
             "LORA_BASE_MODEL_MISMATCH: Adapter expects "
             f"'{status['base_model']}', but '{base_model_name}' was requested."
         )
-    cache_key = f"{effective_base}::{resolved_path}"
+
+    effective_4bit = is_4bit_quantization_enabled() if load_in_4bit is None else bool(load_in_4bit)
+    cache_key = f"{effective_base}::{resolved_path}::4bit={effective_4bit}"
 
     # ── Streamlit cache ───────────────────────────────────────────────────────
     try:
         import streamlit as st
         if hasattr(st, "cache_resource"):
             @st.cache_resource(show_spinner="Loading Fine-Tuned Local LLM & LoRA Adapter…")
-            def _streamlit_cached_loader(b_name: str, a_path: str):
-                return _load_model_and_tokenizer(b_name, a_path)
-            return _streamlit_cached_loader(effective_base, resolved_path)
+            def _streamlit_cached_loader(b_name: str, a_path: str, in_4bit: bool):
+                return _load_model_and_tokenizer(b_name, a_path, load_in_4bit=in_4bit)
+            return _streamlit_cached_loader(effective_base, resolved_path, effective_4bit)
     except Exception:
         pass
 
     # ── Module-level cache (tests / CLI) ──────────────────────────────────────
     if cache_key not in _GLOBAL_MODEL_CACHE:
         _GLOBAL_MODEL_CACHE[cache_key] = _load_model_and_tokenizer(
-            effective_base, resolved_path
+            effective_base, resolved_path, load_in_4bit=effective_4bit
         )
     return _GLOBAL_MODEL_CACHE[cache_key]
 
@@ -571,15 +731,13 @@ def generate_single_question_local(
     model,
     tokenizer,
     temperature: float = 0.4,
-    max_new_tokens: int = LOCAL_MAX_NEW_TOKENS,
+    max_new_tokens: Optional[int] = None,
     correction: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     Generate one structured, grounded question using the fine-tuned model.
-
-    NOTE: temperature is set to 0.4 by default (was 0.2) because the
-    fine-tuned model needs more diversity to produce real question text
-    rather than echoing training stubs.
+    Optimized with torch.inference_mode(), KV-caching, type-calibrated max_new_tokens,
+    and explicit Qwen EOS token (<|im_end|>) termination.
     """
     import torch
 
@@ -607,14 +765,25 @@ def generate_single_question_local(
         device = _model_input_device(model)
         inputs = {k: v.to(device) for k, v in inputs.items()}
 
-        effective_max_new = min(max_new_tokens, LOCAL_MAX_NEW_TOKENS)
-        with torch.no_grad():
+        effective_max_new = get_type_max_new_tokens(qtype, max_new_tokens)
+
+        # Build comprehensive EOS IDs for chat template stopping
+        im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        eos_ids = [tokenizer.eos_token_id]
+        if im_end_id and im_end_id != tokenizer.eos_token_id and isinstance(im_end_id, int):
+            eos_ids.append(im_end_id)
+
+        pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id
+
+        with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=effective_max_new,
                 temperature=max(0.05, temperature),
                 do_sample=temperature > 0.05,
-                pad_token_id=tokenizer.eos_token_id,
+                pad_token_id=pad_id,
+                eos_token_id=eos_ids,
+                use_cache=True,
             )
 
         raw_text, meta = _decode_generated_text(
@@ -648,6 +817,118 @@ def generate_single_question_local(
         return None, f"LOCAL_RUNTIME_ERROR: {exc}"
     except Exception as exc:
         return None, f"LOCAL_INFERENCE_ERROR: {exc}"
+
+
+def generate_questions_local_parallel(
+    items_specs: List[Dict[str, Any]],
+    model,
+    tokenizer,
+    temperature: float = 0.4,
+) -> List[Tuple[Optional[Dict[str, Any]], Optional[str]]]:
+    """
+    Generate multiple questions in parallel using a single batched forward pass
+    with left-padding and torch.inference_mode().
+
+    items_specs: list of dicts with keys:
+      - context: str
+      - topic: str
+      - qtype: str
+      - difficulty: str
+      - bloom_level: str
+      - correction: Optional[str]
+    Returns a list of (parsed_json, error_msg) in the same order as items_specs.
+    """
+    if not items_specs:
+        return []
+
+    import torch
+
+    prompts = []
+    for spec in items_specs:
+        sys_p, usr_p = _question_prompt(
+            context=spec["context"],
+            topic=spec["topic"],
+            qtype=spec["qtype"],
+            difficulty=spec["difficulty"],
+            bloom_level=spec["bloom_level"],
+            correction=spec.get("correction"),
+        )
+        formatted = tokenizer.apply_chat_template(
+            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        prompts.append(formatted)
+
+    batch_max_new = max(get_type_max_new_tokens(spec["qtype"]) for spec in items_specs)
+
+    orig_padding_side = tokenizer.padding_side
+    orig_pad_token_id = tokenizer.pad_token_id
+
+    try:
+        tokenizer.padding_side = "left"
+        pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id
+        tokenizer.pad_token_id = pad_id
+
+        inputs = tokenizer(
+            prompts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=LOCAL_MAX_INPUT_TOKENS,
+        )
+        device = _model_input_device(model)
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+
+        im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        eos_ids = [tokenizer.eos_token_id]
+        if im_end_id and im_end_id != tokenizer.eos_token_id and isinstance(im_end_id, int):
+            eos_ids.append(im_end_id)
+
+        with torch.inference_mode():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=batch_max_new,
+                temperature=max(0.05, temperature),
+                do_sample=temperature > 0.05,
+                pad_token_id=pad_id,
+                eos_token_id=eos_ids,
+                use_cache=True,
+            )
+
+        if outputs is None or len(outputs) != len(items_specs):
+            # Shape mismatch (e.g. mocked generator in test), return error to trigger fallback
+            return [(None, "LOCAL_BATCH_SHAPE_MISMATCH")] * len(items_specs)
+
+        input_len = inputs["input_ids"].shape[1]
+        results = []
+        for i in range(len(items_specs)):
+            gen_tokens = outputs[i][input_len:]
+            text = tokenizer.decode(gen_tokens, skip_special_tokens=True).strip()
+            if not text:
+                results.append((None, "LOCAL_EMPTY_OUTPUT: Model produced an empty response."))
+                continue
+            cleaned_json = clean_local_json_text(text)
+            if not cleaned_json:
+                results.append((None, f"LOCAL_NO_JSON: No JSON object found in output. Raw: {text[:150]!r}"))
+                continue
+            try:
+                parsed = json.loads(cleaned_json)
+                results.append((parsed, None))
+            except json.JSONDecodeError as jde:
+                results.append((None, f"LOCAL_INVALID_JSON: {jde}. Raw: {cleaned_json[:150]!r}"))
+        return results
+
+    except RuntimeError as exc:
+        if _is_cuda_oom(exc):
+            _clear_cuda_cache()
+            return [(None, "LOCAL_CUDA_OOM")] * len(items_specs)
+        return [(None, f"LOCAL_RUNTIME_ERROR: {exc}")] * len(items_specs)
+    except Exception as exc:
+        return [(None, f"LOCAL_INFERENCE_ERROR: {exc}")] * len(items_specs)
+    finally:
+        tokenizer.padding_side = orig_padding_side
+        tokenizer.pad_token_id = orig_pad_token_id
 
 
 # ---------------------------------------------------------------------------
@@ -686,12 +967,14 @@ def split_request_into_batches(
     type_counts: Dict[str, int],
     target_types: List[str],
     max_batch_size: int = LOCAL_MAX_QUESTIONS,
+    max_supported_questions: int = MAX_SUPPORTED_QUESTIONS,
 ) -> List[Dict[str, Any]]:
     """
     Splits a larger quiz request into safe batches, each with count <= max_batch_size.
     Preserves exact requested question-type distribution across the batches.
+    Enforces target_count <= max_supported_questions (default: 50).
     """
-    if target_count < 1:
+    if target_count < 1 or target_count > max_supported_questions:
         return []
 
     # 1. Expand items to generate based on requested type distribution
@@ -729,6 +1012,69 @@ def split_request_into_batches(
 
 
 # ---------------------------------------------------------------------------
+# Context Parsing & Passage Extraction
+# ---------------------------------------------------------------------------
+
+def parse_context_passages(pdf_context: str) -> List[Dict[str, Any]]:
+    """
+    Parse prioritized context string into structured passage objects.
+
+    Extracts page number and section title from markers such as:
+    === [Source: Page X | Section: Y] ===
+    or section-only markers:
+    === [Source: Section: Y] ===
+
+    Falls back to paragraph-level splitting if no structured markers are found.
+    """
+    if not pdf_context or not pdf_context.strip():
+        return []
+
+    marker_pattern = re.compile(
+        r"===\s*\[Source:\s*(?:Page\s+(\d+)\s*\|\s*Section:\s*([^\]]+)|Section:\s*([^\]]+)|Context)\]\s*===",
+        re.IGNORECASE,
+    )
+
+    matches = list(marker_pattern.finditer(pdf_context))
+    if matches:
+        passages: List[Dict[str, Any]] = []
+        for i, match in enumerate(matches):
+            if match.group(1) is not None:
+                try:
+                    page_num = int(match.group(1))
+                except (ValueError, TypeError):
+                    page_num = None
+                section_title = match.group(2).strip()
+            elif match.group(3) is not None:
+                page_num = None
+                section_title = match.group(3).strip()
+            else:
+                page_num = None
+                section_title = "General"
+
+            start_pos = match.end()
+            end_pos = matches[i + 1].start() if i + 1 < len(matches) else len(pdf_context)
+            passage_text = pdf_context[start_pos:end_pos].strip()
+            if passage_text:
+                passages.append({
+                    "text": passage_text,
+                    "page": page_num,
+                    "section": section_title,
+                })
+        if passages:
+            return passages
+
+    # Fallback: split by double newlines or single paragraphs (honest None for unpaged raw text)
+    raw_paragraphs = [p.strip() for p in pdf_context.split("\n\n") if len(p.strip()) > 60]
+    if not raw_paragraphs and pdf_context.strip():
+        raw_paragraphs = [pdf_context.strip()]
+
+    return [
+        {"text": p, "page": None, "section": "General"}
+        for p in raw_paragraphs if p
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Full quiz generation
 # ---------------------------------------------------------------------------
 
@@ -742,6 +1088,10 @@ def generate_quiz_local(
     adapter_path: Optional[str] = None,
     existing_questions: Optional[List[Dict[str, Any]]] = None,
     start_idx: int = 1,
+    load_in_4bit: Optional[bool] = None,
+    progress_callback: Optional[Any] = None,
+    total_requested: Optional[int] = None,
+    min_success_ratio: Optional[float] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     Generate a complete quiz batch via grounded local SFT inference.
@@ -760,7 +1110,10 @@ def generate_quiz_local(
         return None, "LOCAL_INVALID_REQUEST: At least one question type is required."
 
     try:
-        model, tokenizer = load_cached_peft_model(adapter_path=adapter_path)
+        model, tokenizer = load_cached_peft_model(
+            adapter_path=adapter_path,
+            load_in_4bit=load_in_4bit,
+        )
     except Exception as exc:
         return None, str(exc)
 
@@ -777,12 +1130,8 @@ def generate_quiz_local(
     items_to_generate = items_to_generate[:target_count]
 
     # ── Split PDF context into passages ───────────────────────────────────────
-    paragraphs = [p.strip() for p in pdf_context.split("\n\n") if len(p.strip()) > 60]
-    if not paragraphs:
-        # Fall back to the whole context as one block
-        paragraphs = [pdf_context.strip()] if pdf_context.strip() else [""]
-
-    if not paragraphs or not paragraphs[0]:
+    passages = parse_context_passages(pdf_context)
+    if not passages or not passages[0]["text"]:
         return None, (
             "LOCAL_EMPTY_CONTEXT: The extracted PDF text is empty or too short. "
             "Please upload a text-based PDF with enough content."
@@ -800,77 +1149,233 @@ def generate_quiz_local(
             if q_txt:
                 existing_texts.append(q_txt)
 
-    # ── Per-question generation with retries ──────────────────────────────────
+    # ── Parallel micro-batch generation with sequential fallback ──────────────
     generated_questions: List[Dict[str, Any]] = []
     errors: List[str] = []
+    overall_total = total_requested if total_requested is not None else target_count
 
-    for idx, qtype in enumerate(items_to_generate, 1):
-        q_num = start_idx + len(generated_questions)
-        passage = paragraphs[(idx - 1) % len(paragraphs)]
+    for mb_start in range(0, len(items_to_generate), PARALLEL_MICRO_BATCH_SIZE):
+        mb_chunk = items_to_generate[mb_start : mb_start + PARALLEL_MICRO_BATCH_SIZE]
+        mb_specs = []
+        mb_meta = []
 
-        q_json: Optional[Dict[str, Any]] = None
-        last_err: Optional[str] = None
-        correction_hint: Optional[str] = None
+        for offset, qtype in enumerate(mb_chunk):
+            idx = mb_start + offset + 1
+            item_overall_idx = (start_idx - 1) + idx
+            passage_obj = passages[(idx - 1) % len(passages)]
+            passage_text = passage_obj["text"]
+            if len(passage_text) > 1500:
+                passage_text = passage_text[:1500]
+            source_page = passage_obj.get("page")
+            source_section = passage_obj.get("section", "General")
 
-        for attempt in range(LOCAL_MAX_RETRIES + 1):
-            raw_q, raw_err = generate_single_question_local(
-                context=passage,
-                topic=target_topic,
-                qtype=qtype,
-                difficulty=target_diff,
-                bloom_level=bloom,
-                model=model,
-                tokenizer=tokenizer,
-                correction=correction_hint,
+            mb_specs.append({
+                "context": passage_text,
+                "topic": target_topic,
+                "qtype": qtype,
+                "difficulty": target_diff,
+                "bloom_level": bloom,
+            })
+            mb_meta.append({
+                "qtype": qtype,
+                "passage_text": passage_text,
+                "source_page": source_page,
+                "source_section": source_section,
+                "item_overall_idx": item_overall_idx,
+            })
+
+        # Notify progress for questions in this batch
+        for m_item in mb_meta:
+            _safe_progress_callback(
+                progress_callback,
+                m_item["item_overall_idx"],
+                overall_total,
+                f"Generating question {m_item['item_overall_idx']} of {overall_total} ({m_item['qtype']})...",
+                stage="question",
+                question_num=m_item["item_overall_idx"],
+                total_questions=overall_total,
+                qtype=m_item["qtype"],
             )
+
+        # Attempt parallel generation for this micro-batch
+        try:
+            parallel_raw = generate_questions_local_parallel(
+                mb_specs, model, tokenizer, temperature=0.4
+            )
+        except Exception as p_exc:
+            parallel_raw = [(None, str(p_exc))] * len(mb_chunk)
+
+        if not parallel_raw or len(parallel_raw) != len(mb_chunk):
+            parallel_raw = [(None, "Shape mismatch")] * len(mb_chunk)
+
+        # Process and validate each question in the micro-batch
+        for offset, (raw_q, raw_err) in enumerate(parallel_raw):
+            meta = mb_meta[offset]
+            item_overall_idx = meta["item_overall_idx"]
+            qtype = meta["qtype"]
+            passage_text = meta["passage_text"]
+            source_page = meta["source_page"]
+            source_section = meta["source_section"]
+
+            q_json = None
+            last_err = None
 
             if raw_q is not None:
                 try:
                     validated = _validate_local_question(
-                        raw_q, qtype, target_topic, target_diff, context=passage
+                        raw_q, qtype, target_topic, target_diff, context=passage_text
                     )
                     cand_text = validated["question"].strip()
-                    # Check deduplication against previous batches and current batch
                     if any(are_questions_duplicate(cand_text, ex) for ex in existing_texts):
                         last_err = "Duplicate question generated"
-                        correction_hint = (
-                            f"Your previous question '{cand_text[:50]}...' was already used. "
-                            "Generate a completely different question on another aspect of the passage."
+                    else:
+                        q_json = validated
+                        _safe_progress_callback(
+                            progress_callback,
+                            item_overall_idx,
+                            overall_total,
+                            f"Question {item_overall_idx} validated.",
+                            stage="validated",
+                            question_num=item_overall_idx,
+                            total_questions=overall_total,
+                            qtype=qtype,
                         )
-                        continue
-
-                    q_json = validated
-                    break
                 except ValueError as ve:
                     last_err = str(ve)
-                    correction_hint = (
-                        f"Your previous answer was rejected: {last_err}. "
-                        "Generate a NEW, SPECIFIC question with real content from the context."
-                    )
             else:
                 last_err = raw_err
-                correction_hint = raw_err
 
-        if q_json is not None:
-            q_json["question_id"] = f"Q{q_num}"
-            existing_texts.append(q_json["question"].strip())
-            generated_questions.append(q_json)
-        else:
-            errors.append(f"Q{q_num} ({qtype}): {last_err or 'Unknown generation error'}")
+            # If parallel output failed validation, duplicate check, or had an error:
+            # Fallback to sequential retry with correction hints!
+            if q_json is None:
+                correction_hint = (
+                    f"Your previous answer was rejected: {last_err}. "
+                    "Generate a NEW, SPECIFIC question with real content from the context."
+                )
+                for retry_idx in range(1, LOCAL_MAX_RETRIES + 1):
+                    _safe_progress_callback(
+                        progress_callback,
+                        item_overall_idx,
+                        overall_total,
+                        f"Retrying question {item_overall_idx} of {overall_total} (attempt {retry_idx + 1})...",
+                        stage="retry",
+                        question_num=item_overall_idx,
+                        total_questions=overall_total,
+                        attempt=retry_idx + 1,
+                        qtype=qtype,
+                    )
+
+                    retry_q, retry_err = generate_single_question_local(
+                        context=passage_text,
+                        topic=target_topic,
+                        qtype=qtype,
+                        difficulty=target_diff,
+                        bloom_level=bloom,
+                        model=model,
+                        tokenizer=tokenizer,
+                        correction=correction_hint,
+                    )
+
+                    if retry_q is not None:
+                        try:
+                            val_retry = _validate_local_question(
+                                retry_q, qtype, target_topic, target_diff, context=passage_text
+                            )
+                            c_text = val_retry["question"].strip()
+                            if any(are_questions_duplicate(c_text, ex) for ex in existing_texts):
+                                last_err = "Duplicate question generated"
+                                correction_hint = (
+                                    f"Your previous question '{c_text[:50]}...' was already used. "
+                                    "Generate a completely different question on another aspect of the passage."
+                                )
+                                continue
+                            q_json = val_retry
+                            _safe_progress_callback(
+                                progress_callback,
+                                item_overall_idx,
+                                overall_total,
+                                f"Question {item_overall_idx} validated.",
+                                stage="validated",
+                                question_num=item_overall_idx,
+                                total_questions=overall_total,
+                                qtype=qtype,
+                            )
+                            break
+                        except ValueError as ve:
+                            last_err = str(ve)
+                            correction_hint = (
+                                f"Your previous answer was rejected: {last_err}. "
+                                "Generate a NEW, SPECIFIC question with real content from the context."
+                            )
+                    else:
+                        last_err = retry_err
+                        correction_hint = retry_err
+
+            if q_json is not None:
+                q_json["question_id"] = f"Q{item_overall_idx}"
+                q_json["source_page"] = source_page
+                q_json["source_section"] = source_section
+                existing_texts.append(q_json["question"].strip())
+                generated_questions.append(q_json)
+            else:
+                errors.append(f"Question {item_overall_idx} ({qtype}): {last_err or 'Unknown generation error'}")
+                _safe_progress_callback(
+                    progress_callback,
+                    item_overall_idx,
+                    overall_total,
+                    f"Question {item_overall_idx} failed after retries.",
+                    stage="failed",
+                    question_num=item_overall_idx,
+                    total_questions=overall_total,
+                    qtype=qtype,
+                )
 
     # ── Result assembly ───────────────────────────────────────────────────────
+    ratio = get_min_success_ratio(min_success_ratio)
+    min_required = max(1, int(math.ceil(target_count * ratio)))
+
     if not generated_questions:
-        return None, (
+        err_msg = (
             f"Local model returned 0 of {target_count} requested questions. "
             f"Errors: {'; '.join(errors)}"
         )
+        _safe_progress_callback(
+            progress_callback,
+            0,
+            overall_total,
+            err_msg,
+            stage="error",
+        )
+        return None, err_msg
 
-    if len(generated_questions) < target_count:
-        # Return partial results with a descriptive error rather than none
-        return None, (
+    if len(generated_questions) < min_required:
+        err_msg = (
             f"Local model returned only {len(generated_questions)} of "
-            f"{target_count} requested questions. "
+            f"{target_count} requested questions (below threshold of {min_required} required). "
             f"Errors: {'; '.join(errors)}"
+        )
+        _safe_progress_callback(
+            progress_callback,
+            len(generated_questions),
+            overall_total,
+            err_msg,
+            stage="error",
+        )
+        return None, err_msg
+
+    # Renumber generated questions cleanly (Q1, Q2, etc.) so question IDs remain contiguous
+    for i, q in enumerate(generated_questions, start=start_idx):
+        q["question_id"] = f"Q{i}"
+
+    if total_requested is None:
+        _safe_progress_callback(
+            progress_callback,
+            len(generated_questions),
+            overall_total,
+            f"Generated {len(generated_questions)} of {overall_total} questions.",
+            stage="summary",
+            succeeded=len(generated_questions),
+            total_questions=overall_total,
         )
 
     quiz_dict = {
@@ -879,7 +1384,16 @@ def generate_quiz_local(
         "difficulty": target_diff,
         "questions": generated_questions,
     }
-    return quiz_dict, None
+
+    err_summary = None
+    if len(generated_questions) < target_count:
+        err_summary = (
+            f"Partial generation: Produced {len(generated_questions)} of "
+            f"{target_count} requested questions. "
+            f"Errors: {'; '.join(errors)}"
+        )
+
+    return quiz_dict, err_summary
 
 
 def generate_quiz_local_batched(
@@ -892,6 +1406,8 @@ def generate_quiz_local_batched(
     adapter_path: Optional[str] = None,
     progress_callback: Optional[Any] = None,
     max_batch_size: int = LOCAL_MAX_QUESTIONS,
+    load_in_4bit: Optional[bool] = None,
+    min_success_ratio: Optional[float] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     Orchestrates multi-batch quiz generation using the local fine-tuned model.
@@ -900,6 +1416,11 @@ def generate_quiz_local_batched(
     """
     if target_count < 1:
         return None, "LOCAL_INVALID_REQUEST: target_count must be at least 1."
+    if target_count > MAX_SUPPORTED_QUESTIONS:
+        return None, (
+            f"LOCAL_REQUEST_TOO_LARGE: Requested {target_count} questions exceeds "
+            f"maximum supported limit of {MAX_SUPPORTED_QUESTIONS}."
+        )
     if not target_types:
         return None, "LOCAL_INVALID_REQUEST: At least one question type is required."
 
@@ -916,21 +1437,23 @@ def generate_quiz_local_batched(
     all_questions: List[Dict[str, Any]] = []
     batch_errors: List[str] = []
     total_batches = len(batches)
+    planned_start_idx = 1
 
     for b_idx, batch_plan in enumerate(batches, 1):
         b_count = batch_plan["count"]
         b_types = batch_plan["target_types"]
         b_type_counts = batch_plan["type_counts"]
 
-        if progress_callback:
-            try:
-                progress_callback(
-                    b_idx,
-                    total_batches,
-                    f"Generating batch {b_idx} of {total_batches} ({b_count} questions)..."
-                )
-            except Exception:
-                pass
+        _safe_progress_callback(
+            progress_callback,
+            b_idx,
+            total_batches,
+            f"Generating batch {b_idx} of {total_batches} ({b_count} questions)...",
+            stage="batch",
+            batch_num=b_idx,
+            total_batches=total_batches,
+            batch_count=b_count,
+        )
 
         # Execute single batch through generate_quiz_local with deduplication context
         batch_quiz, batch_err = generate_quiz_local(
@@ -942,20 +1465,36 @@ def generate_quiz_local_batched(
             type_counts=b_type_counts,
             adapter_path=adapter_path,
             existing_questions=all_questions,
-            start_idx=len(all_questions) + 1,
+            start_idx=planned_start_idx,
+            load_in_4bit=load_in_4bit,
+            progress_callback=progress_callback,
+            total_requested=target_count,
+            min_success_ratio=min_success_ratio,
         )
+
+        planned_start_idx += b_count
 
         if batch_quiz and batch_quiz.get("questions"):
             all_questions.extend(batch_quiz["questions"])
-        elif batch_err:
-            batch_errors.append(f"Batch {b_idx} of {total_batches} failed: {batch_err}")
+        if batch_err:
+            batch_errors.append(f"Batch {b_idx} of {total_batches}: {batch_err}")
+
+    ratio = get_min_success_ratio(min_success_ratio)
+    min_required = max(1, int(math.ceil(target_count * ratio)))
+
+    if not all_questions:
+        return None, f"Local model quiz generation failed for all batches: {'; '.join(batch_errors)}"
+
+    if len(all_questions) < min_required:
+        return None, (
+            f"Local model generated only {len(all_questions)} of {target_count} "
+            f"requested questions (below threshold of {min_required} required). "
+            f"Errors: {'; '.join(batch_errors)}"
+        )
 
     # Renumber all accumulated questions sequentially: Q1, Q2, ..., QN
     for i, q in enumerate(all_questions, 1):
         q["question_id"] = f"Q{i}"
-
-    if not all_questions:
-        return None, f"Local model quiz generation failed for all batches: {'; '.join(batch_errors)}"
 
     quiz_dict = {
         "title": f"{target_topic} Assessment",

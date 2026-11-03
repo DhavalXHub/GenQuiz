@@ -434,7 +434,9 @@ class QuizEvaluator:
                 "topic": topic,
                 "difficulty": q.difficulty,
                 "evaluator_label": evaluator_label,
-                "is_saved_dataset": q.is_saved_dataset
+                "is_saved_dataset": q.is_saved_dataset,
+                "source_page": getattr(q, "source_page", None),
+                "source_section": getattr(q, "source_section", None),
             })
 
         percentage = round((earned_points / total_questions * 100), 1) if total_questions > 0 else 0.0

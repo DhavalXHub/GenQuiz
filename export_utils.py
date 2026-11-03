@@ -159,6 +159,16 @@ def generate_assessment_pdf(
             story.append(Paragraph(f"<b>Expected Answer:</b> {q.correct_answer}", body_style))
 
         story.append(Paragraph(f"<b>Document Explanation:</b> {q.explanation}", meta_style))
+        has_page = getattr(q, "source_page", None) is not None
+        raw_sec = getattr(q, "source_section", None)
+        has_sec = bool(raw_sec and str(raw_sec).strip() and str(raw_sec).strip().lower() not in {"general", "general overview", "context"})
+
+        if has_page and has_sec:
+            story.append(Paragraph(f"<b>Document Source:</b> Page {q.source_page} | Section: {str(raw_sec).strip()}", meta_style))
+        elif has_page:
+            story.append(Paragraph(f"<b>Document Source:</b> Page {q.source_page}", meta_style))
+        elif has_sec:
+            story.append(Paragraph(f"<b>Document Source:</b> Section: {str(raw_sec).strip()}", meta_style))
         story.append(Spacer(1, 8))
 
     doc.build(story)
