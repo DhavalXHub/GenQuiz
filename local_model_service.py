@@ -157,16 +157,28 @@ def _clear_cuda_cache() -> None:
 
 
 def _model_input_device(model):
-    """Find the device on which model inputs should be placed."""
+    """
+    Find the device on which model inputs should be placed.
+    Prefers the HF `model.device` attribute, then the first parameter's device;
+    falls back to "cpu" (e.g. for mocks without parameters).
+    """
+    try:
+        import torch
+    except ImportError:
+        return "cpu"
+
+    dev = getattr(model, "device", None)
+    if isinstance(dev, torch.device):
+        return dev
     try:
         dev = next(model.parameters()).device
-        if isinstance(dev, torch.device):
-            return dev
-        if isinstance(dev, str) and (dev.startswith("cuda") or dev == "cpu"):
-            return dev
+    except (AttributeError, StopIteration, TypeError, RuntimeError):
         return "cpu"
-    except (AttributeError, StopIteration, Exception):
-        return "cpu"
+    if isinstance(dev, torch.device):
+        return dev
+    if isinstance(dev, str) and (dev.startswith("cuda") or dev == "cpu"):
+        return dev
+    return "cpu"
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +192,7 @@ def _question_prompt(
     difficulty: str,
     bloom_level: str,
     correction: Optional[str] = None,
+    avoid_questions: Optional[List[str]] = None,
 ) -> Tuple[str, str]:
     """
     Build the system and user prompts for one grounded question.
@@ -188,6 +201,11 @@ def _question_prompt(
     or generic dummy values such as "First"/"Second"/"Third"/"Fourth" because
     the fine-tuned Qwen model was trained on those stub values and will
     reproduce them verbatim when it sees them in the prompt.
+
+    avoid_questions lists questions already accepted for the same passage so a reused
+    passage yields a different question. (A tested "quote the evidence sentence / one
+    explicit fact" rule set lowered blind-graded accuracy for the 1.5B model and is
+    deliberately not used here.)
     """
     system_prompt = (
         "You are an expert educational assessment author. "
@@ -238,6 +256,14 @@ def _question_prompt(
         "}"
     )
 
+    avoid_block = ""
+    if avoid_questions:
+        listed = "\n".join(f"- {q}" for q in avoid_questions[:6])
+        avoid_block = (
+            "\n\nThese questions were already asked about this context. Ask about a DIFFERENT fact "
+            f"and do not rephrase them:\n{listed}"
+        )
+
     user_prompt = (
         f"SOURCE CONTEXT:\n{context.strip()}\n\n"
         f"TASK:\n"
@@ -245,6 +271,7 @@ def _question_prompt(
         f"Bloom's Taxonomy level: {bloom_level}\n\n"
         f"{options_instruction}\n\n"
         f"{schema_example}"
+        f"{avoid_block}"
     )
 
     if correction:
@@ -446,6 +473,9 @@ def _failure_label(err: Optional[str]) -> str:
     msg = str(err or "").lower()
     if msg.startswith("local_"):
         return msg.split(":", 1)[0].strip().upper()
+    if msg.startswith("verification failed:"):
+        first_reason = msg.split(":", 1)[1].split(",")[0].strip()
+        return f"verification_{first_reason}" if first_reason else "verification"
     for needle, label in (
         ("duplicate", "duplicate"),
         ("question_type must be", "wrong_question_type"),
@@ -534,13 +564,17 @@ def get_adapter_status(custom_path: Optional[str] = None) -> Dict[str, Any]:
             pass
 
         is_4bit = is_4bit_quantization_enabled()
-        mode_str = "4-bit NF4 Quantized" if is_4bit else "BF16/FP16"
+        merge = is_lora_merge_enabled() and not is_4bit
+        mode_str = "4-bit NF4 Quantized" if is_4bit else (
+            "BF16/FP16, LoRA merged in memory" if merge else "BF16/FP16"
+        )
         return {
             "is_available": True,
             "has_weights": has_weights,
             "adapter_path": resolved,
             "base_model": base_model_name,
             "load_in_4bit": is_4bit,
+            "merge_lora": merge,
             "message": (
                 f"Fine-tuned LoRA adapter detected at '{resolved}' "
                 f"(Base: {base_model_name}, Mode: {mode_str})"
@@ -554,6 +588,7 @@ def get_adapter_status(custom_path: Optional[str] = None) -> Dict[str, Any]:
             "adapter_path": target_path,
             "base_model": DEFAULT_BASE_MODEL,
             "load_in_4bit": is_4bit_quantization_enabled(),
+            "merge_lora": is_lora_merge_enabled() and not is_4bit_quantization_enabled(),
             "message": (
                 f"LoRA adapter weights not found at '{target_path}'.\n"
                 "Please run 'GenQuiz_FineTuning.ipynb' in Google Colab (free T4 GPU), "
@@ -575,6 +610,16 @@ def is_4bit_quantization_enabled() -> bool:
     return val in ("1", "true", "yes", "on")
 
 
+def is_lora_merge_enabled() -> bool:
+    """
+    Return True unless LOCAL_MERGE_LORA is set to a falsy value ('0', 'false', 'no', 'off').
+    Merging folds the LoRA weights into the base weights IN MEMORY only (never saved to disk);
+    it is applied in BF16/FP16 mode only and is always skipped for 4-bit NF4 loading.
+    """
+    val = os.getenv("LOCAL_MERGE_LORA", "").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
 # ---------------------------------------------------------------------------
 # Model loading
 # ---------------------------------------------------------------------------
@@ -583,11 +628,15 @@ def _load_model_and_tokenizer(
     base_model_name: str,
     adapter_path: str,
     load_in_4bit: bool = False,
+    merge_lora: bool = False,
 ):
     """
     Internal loader: attaches the LoRA adapter to the base causal LM.
     Supports optional 4-bit NF4 quantization via BitsAndBytesConfig when load_in_4bit=True.
     Preserves default BF16/FP16 precision when load_in_4bit=False.
+    When merge_lora=True (BF16/FP16 only), the adapter is merged into the base weights
+    in memory via merge_and_unload(); nothing is written to disk. If merging fails,
+    a clean unmerged PEFT model is reloaded instead.
     """
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -665,13 +714,35 @@ def _load_model_and_tokenizer(
         raise RuntimeError(
             f"LOCAL_ADAPTER_LOAD_ERROR: Failed to attach LoRA adapter from '{adapter_path}': {exc}"
         )
+    # ── Optional in-memory LoRA merge (never for 4-bit; never saved to disk) ─
+    lora_merged = False
+    if merge_lora and not load_in_4bit:
+        merge_t0 = time.perf_counter()
+        try:
+            model = model.merge_and_unload()
+            lora_merged = True
+        except Exception as exc:
+            # A partially merged model may hold mixed weights: discard it and
+            # reload a clean, unmerged PEFT model instead.
+            print(
+                f"[GenQuiz] LoRA merge failed ({exc}); reloading the unmerged adapter.",
+                file=sys.stderr,
+            )
+            perf_metrics.set_meta(lora_merge_error=type(exc).__name__)
+            del model, base_model
+            _clear_cuda_cache()
+            return _load_model_and_tokenizer(
+                base_model_name, adapter_path, load_in_4bit=load_in_4bit, merge_lora=False
+            )
+        perf_metrics.set_meta(lora_merge_s=round(time.perf_counter() - merge_t0, 4))
+
     model.eval()
 
     if device == "cpu":
         model.to("cpu")
 
     perf_metrics.mark_model_loaded()
-    perf_metrics.set_meta(model_cold_load=True)
+    perf_metrics.set_meta(model_cold_load=True, lora_merged=lora_merged)
     return model, tokenizer
 
 
@@ -687,6 +758,7 @@ def load_cached_peft_model(
     base_model_name: Optional[str] = None,
     adapter_path: Optional[str] = None,
     load_in_4bit: Optional[bool] = None,
+    merge_lora: Optional[bool] = None,
 ):
     """
     Loads and caches the fine-tuned model and tokenizer in memory.
@@ -696,6 +768,9 @@ def load_cached_peft_model(
     1. Explicit load_in_4bit argument if provided (True or False).
     2. LOCAL_LOAD_IN_4BIT environment variable ('1', 'true', 'yes', 'on').
     3. Defaults to False (preserving existing BF16/FP16 behavior).
+
+    LoRA merging: explicit merge_lora argument, else LOCAL_MERGE_LORA (enabled by default).
+    Always disabled for 4-bit loading. Merged and unmerged models use separate cache keys.
     """
     resolved_path = resolve_adapter_path(adapter_path)
     if not resolved_path:
@@ -715,23 +790,24 @@ def load_cached_peft_model(
         )
 
     effective_4bit = is_4bit_quantization_enabled() if load_in_4bit is None else bool(load_in_4bit)
-    cache_key = f"{effective_base}::{resolved_path}::4bit={effective_4bit}"
+    effective_merge = (is_lora_merge_enabled() if merge_lora is None else bool(merge_lora)) and not effective_4bit
+    cache_key = f"{effective_base}::{resolved_path}::4bit={effective_4bit}::merge={effective_merge}"
 
     # ── Streamlit cache ───────────────────────────────────────────────────────
     try:
         import streamlit as st
         if hasattr(st, "cache_resource"):
             @st.cache_resource(show_spinner="Loading Fine-Tuned Local LLM & LoRA Adapter…")
-            def _streamlit_cached_loader(b_name: str, a_path: str, in_4bit: bool):
-                return _load_model_and_tokenizer(b_name, a_path, load_in_4bit=in_4bit)
-            return _streamlit_cached_loader(effective_base, resolved_path, effective_4bit)
+            def _streamlit_cached_loader(b_name: str, a_path: str, in_4bit: bool, merge: bool):
+                return _load_model_and_tokenizer(b_name, a_path, load_in_4bit=in_4bit, merge_lora=merge)
+            return _streamlit_cached_loader(effective_base, resolved_path, effective_4bit, effective_merge)
     except Exception:
         pass
 
     # ── Module-level cache (tests / CLI) ──────────────────────────────────────
     if cache_key not in _GLOBAL_MODEL_CACHE:
         _GLOBAL_MODEL_CACHE[cache_key] = _load_model_and_tokenizer(
-            effective_base, resolved_path, load_in_4bit=effective_4bit
+            effective_base, resolved_path, load_in_4bit=effective_4bit, merge_lora=effective_merge
         )
     return _GLOBAL_MODEL_CACHE[cache_key]
 
@@ -770,6 +846,7 @@ def generate_single_question_local(
     temperature: float = 0.4,
     max_new_tokens: Optional[int] = None,
     correction: Optional[str] = None,
+    avoid_questions: Optional[List[str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     Generate one structured, grounded question using the fine-tuned model.
@@ -780,7 +857,8 @@ def generate_single_question_local(
 
     with perf_metrics.stage("prompt_construction"):
         system_prompt, user_prompt = _question_prompt(
-            context, topic, qtype, difficulty, bloom_level, correction=correction
+            context, topic, qtype, difficulty, bloom_level, correction=correction,
+            avoid_questions=avoid_questions,
         )
 
         messages = [
@@ -897,6 +975,7 @@ def generate_questions_local_parallel(
                 difficulty=spec["difficulty"],
                 bloom_level=spec["bloom_level"],
                 correction=spec.get("correction"),
+                avoid_questions=spec.get("avoid_questions"),
             )
             formatted = tokenizer.apply_chat_template(
                 [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
@@ -979,6 +1058,114 @@ def generate_questions_local_parallel(
     finally:
         tokenizer.padding_side = orig_padding_side
         tokenizer.pad_token_id = orig_pad_token_id
+
+
+# ---------------------------------------------------------------------------
+# Answer-key self-check (independent re-solve by the local model)
+# ---------------------------------------------------------------------------
+
+_SELF_CHECK_SYSTEM = (
+    "You are a strict exam checker. Use ONLY the source context. "
+    "Choose the single option that the context explicitly supports. Reply with the answer only."
+)
+
+
+def self_check_answers_batch(
+    items: List[Dict[str, Any]],
+    model,
+    tokenizer,
+) -> List[Optional[bool]]:
+    """
+    Re-solve MCQ / True-False questions from their passage with greedy decoding and compare
+    with the keyed answer. MCQs are solved twice (original and reversed option order) and
+    count as disagreeing if either run picks a different option.
+
+    Measured on 80 blind-graded questions: catches ~26% of wrong keys and falsely flags ~7%
+    of correct ones. The local model shares its own misconceptions, so this is a weak,
+    cheap signal, not a guarantee.
+
+    items: [{"question", "question_type", "options", "correct_answer", "passage"}]
+    Returns per item: True (agrees), False (disagrees) or None (not checkable / unavailable).
+    Never raises.
+    """
+    results: List[Optional[bool]] = [None] * len(items)
+    try:
+        import torch
+        if not isinstance(model, torch.nn.Module):
+            return results
+        jobs = []  # (item_index, prompt, letter_map or None)
+        for i, it in enumerate(items):
+            qtype = it.get("question_type")
+            if qtype == "MCQ" and isinstance(it.get("options"), dict) and set(it["options"]) == {"A", "B", "C", "D"}:
+                for order in (("A", "B", "C", "D"), ("D", "C", "B", "A")):
+                    shown = "\n".join(f"{new}) {it['options'][old]}" for new, old in zip("ABCD", order))
+                    user = (f"SOURCE CONTEXT:\n{it['passage']}\n\nQUESTION: {it['question']}\n{shown}\n\n"
+                            "Answer with the letter only:")
+                    jobs.append((i, user, dict(zip("ABCD", order))))
+            elif qtype == "True/False":
+                user = (f"SOURCE CONTEXT:\n{it['passage']}\n\nSTATEMENT: {it['question']}\n\n"
+                        "Is the statement True or False according to the context? Answer True or False only:")
+                jobs.append((i, user, None))
+        if not jobs:
+            return results
+
+        prompts = [
+            tokenizer.apply_chat_template(
+                [{"role": "system", "content": _SELF_CHECK_SYSTEM}, {"role": "user", "content": u}],
+                tokenize=False, add_generation_prompt=True,
+            )
+            for _, u, _ in jobs
+        ]
+        orig_side = tokenizer.padding_side
+        try:
+            tokenizer.padding_side = "left"
+            with perf_metrics.stage("self_check"):
+                enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True,
+                                max_length=LOCAL_MAX_INPUT_TOKENS)
+                enc = {k: v.to(_model_input_device(model)) for k, v in enc.items()}
+                with torch.inference_mode():
+                    out = model.generate(
+                        **enc, max_new_tokens=3, do_sample=False,
+                        pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+                    )
+        finally:
+            tokenizer.padding_side = orig_side
+
+        input_len = enc["input_ids"].shape[1]
+        verdicts: Dict[int, List[bool]] = {}
+        for j, (i, _, letter_map) in enumerate(jobs):
+            text = tokenizer.decode(out[j][input_len:], skip_special_tokens=True).strip()
+            key = str(items[i]["correct_answer"]).strip()
+            if letter_map is not None:
+                m = re.search(r"\b([ABCD])\b", text.upper())
+                if not m:
+                    continue
+                verdicts.setdefault(i, []).append(letter_map[m.group(1)] == key.upper())
+            else:
+                m = re.search(r"\b(true|false)\b", text.lower())
+                if not m:
+                    continue
+                verdicts.setdefault(i, []).append(m.group(1) == key.lower())
+        for i, v in verdicts.items():
+            results[i] = all(v)
+        perf_metrics.incr("self_check_items", len(verdicts))
+    except Exception:
+        return [None] * len(items)
+    return results
+
+
+def _source_verify(q: Dict[str, Any], passage: str) -> Dict[str, Any]:
+    """Deterministic source verification (no-op result when verification is disabled)."""
+    import answer_verifier
+    if not answer_verifier.verification_enabled():
+        return {"status": None, "reasons": [], "checks": {}}
+    with perf_metrics.stage("source_verification"):
+        return answer_verifier.verify_against_source(q, passage)
+
+
+def _local_self_check_enabled() -> bool:
+    import answer_verifier
+    return answer_verifier.verification_enabled() and answer_verifier.model_verifier_mode("local") == "local"
 
 
 # ---------------------------------------------------------------------------
@@ -1204,6 +1391,28 @@ def generate_quiz_local(
     generated_questions: List[Dict[str, Any]] = []
     errors: List[str] = []
     overall_total = total_requested if total_requested is not None else target_count
+    passage_questions: Dict[int, List[str]] = {}  # passage index -> accepted question stems
+    self_check_on = _local_self_check_enabled()
+
+    def _first_pass_candidate(raw_q, raw_err, meta):
+        """Structural validation, dedup and source verification. Returns (q_json, last_err, verdict)."""
+        if raw_q is None:
+            return None, raw_err, None
+        try:
+            with perf_metrics.stage("validation"):
+                validated = _validate_local_question(
+                    raw_q, meta["qtype"], target_topic, target_diff, context=meta["passage_text"]
+                )
+                is_dup = any(are_questions_duplicate(validated["question"].strip(), ex) for ex in existing_texts)
+        except ValueError as ve:
+            return None, str(ve), None
+        if is_dup:
+            return None, "Duplicate question generated", None
+        verdict = _source_verify(validated, meta["passage_text"])
+        if verdict["status"] == "rejected":
+            perf_metrics.incr("verification_rejections")
+            return None, "Verification failed: " + ", ".join(verdict["reasons"]), verdict
+        return validated, None, verdict
 
     for mb_start in range(0, len(items_to_generate), PARALLEL_MICRO_BATCH_SIZE):
         mb_chunk = items_to_generate[mb_start : mb_start + PARALLEL_MICRO_BATCH_SIZE]
@@ -1214,7 +1423,10 @@ def generate_quiz_local(
         for offset, qtype in enumerate(mb_chunk):
             idx = mb_start + offset + 1
             item_overall_idx = (start_idx - 1) + idx
-            passage_obj = passages[(idx - 1) % len(passages)]
+            # Distinct passages first (passages are MMR-ordered); reuse only when
+            # more questions than passages are requested.
+            passage_index = (idx - 1) % len(passages)
+            passage_obj = passages[passage_index]
             passage_text = passage_obj["text"]
             if len(passage_text) > 1500:
                 passage_text = passage_text[:1500]
@@ -1227,10 +1439,12 @@ def generate_quiz_local(
                 "qtype": qtype,
                 "difficulty": target_diff,
                 "bloom_level": bloom,
+                "avoid_questions": list(passage_questions.get(passage_index, [])) or None,
             })
             mb_meta.append({
                 "qtype": qtype,
                 "passage_text": passage_text,
+                "passage_index": passage_index,
                 "source_page": source_page,
                 "source_section": source_section,
                 "item_overall_idx": item_overall_idx,
@@ -1260,7 +1474,28 @@ def generate_quiz_local(
         if not parallel_raw or len(parallel_raw) != len(mb_chunk):
             parallel_raw = [(None, "Shape mismatch")] * len(mb_chunk)
 
-        # Process and validate each question in the micro-batch
+        # First pass: structural validation + source verification for the whole micro-batch,
+        # then one batched model self-check over the surviving candidates.
+        first_pass = [
+            _first_pass_candidate(raw_q, raw_err, mb_meta[offset])
+            for offset, (raw_q, raw_err) in enumerate(parallel_raw)
+        ]
+        if self_check_on:
+            cand_offsets = [o for o, (q, _, _) in enumerate(first_pass) if q is not None]
+            checks = self_check_answers_batch(
+                [dict(first_pass[o][0], passage=mb_meta[o]["passage_text"]) for o in cand_offsets],
+                model, tokenizer,
+            ) if cand_offsets else []
+            for o, agrees in zip(cand_offsets, checks):
+                q, _, verdict = first_pass[o]
+                if agrees is False:
+                    perf_metrics.incr("self_check_rejections")
+                    first_pass[o] = (None, "Verification failed: model_check_disagrees",
+                                     {"status": "rejected", "reasons": ["model_check_disagrees"]})
+                else:
+                    first_pass[o] = (q, None, dict(verdict or {}, model_agrees=agrees))
+
+        # Process each question in the micro-batch (retrying failures)
         for offset, (raw_q, raw_err) in enumerate(parallel_raw):
             meta = mb_meta[offset]
             item_overall_idx = meta["item_overall_idx"]
@@ -1269,45 +1504,37 @@ def generate_quiz_local(
             source_page = meta["source_page"]
             source_section = meta["source_section"]
 
-            q_json = None
-            last_err = None
+            q_json, last_err, verdict = first_pass[offset]
+            # Re-check duplicates against questions accepted earlier in this micro-batch
+            if q_json is not None and any(
+                are_questions_duplicate(q_json["question"].strip(), ex) for ex in existing_texts
+            ):
+                q_json, last_err, verdict = None, "Duplicate question generated", None
+            if q_json is not None:
+                _safe_progress_callback(
+                    progress_callback,
+                    item_overall_idx,
+                    overall_total,
+                    f"Question {item_overall_idx} validated.",
+                    stage="validated",
+                    question_num=item_overall_idx,
+                    total_questions=overall_total,
+                    qtype=qtype,
+                )
 
-            if raw_q is not None:
-                try:
-                    with perf_metrics.stage("validation"):
-                        validated = _validate_local_question(
-                            raw_q, qtype, target_topic, target_diff, context=passage_text
-                        )
-                        cand_text = validated["question"].strip()
-                        is_dup = any(are_questions_duplicate(cand_text, ex) for ex in existing_texts)
-                    if is_dup:
-                        last_err = "Duplicate question generated"
-                    else:
-                        q_json = validated
-                        _safe_progress_callback(
-                            progress_callback,
-                            item_overall_idx,
-                            overall_total,
-                            f"Question {item_overall_idx} validated.",
-                            stage="validated",
-                            question_num=item_overall_idx,
-                            total_questions=overall_total,
-                            qtype=qtype,
-                        )
-                except ValueError as ve:
-                    last_err = str(ve)
-            else:
-                last_err = raw_err
-
-            # If parallel output failed validation, duplicate check, or had an error:
+            # If parallel output failed validation, duplicate check, verification or had an error:
             # Fallback to sequential retry with correction hints!
             if q_json is None:
                 perf_metrics.incr("questions_needing_retry")
                 perf_metrics.incr(f"first_pass_failure.{_failure_label(last_err)}")
-                correction_hint = (
-                    f"Your previous answer was rejected: {last_err}. "
-                    "Generate a NEW, SPECIFIC question with real content from the context."
-                )
+                if verdict and verdict.get("reasons"):
+                    import answer_verifier
+                    correction_hint = answer_verifier.correction_hint(verdict["reasons"])
+                else:
+                    correction_hint = (
+                        f"Your previous answer was rejected: {last_err}. "
+                        "Generate a NEW, SPECIFIC question with real content from the context."
+                    )
                 perf_metrics.push_scope("retry")
                 retry_t0 = time.perf_counter()
                 for retry_idx in range(1, LOCAL_MAX_RETRIES + 1):
@@ -1333,6 +1560,7 @@ def generate_quiz_local(
                         model=model,
                         tokenizer=tokenizer,
                         correction=correction_hint,
+                        avoid_questions=list(passage_questions.get(meta["passage_index"], [])) or None,
                     )
 
                     if retry_q is not None:
@@ -1351,6 +1579,23 @@ def generate_quiz_local(
                                 )
                                 perf_metrics.incr(f"retry_failure.{_failure_label(last_err)}")
                                 continue
+                            retry_verdict = _source_verify(val_retry, passage_text)
+                            if retry_verdict["status"] != "rejected" and self_check_on:
+                                agrees = self_check_answers_batch(
+                                    [dict(val_retry, passage=passage_text)], model, tokenizer
+                                )[0]
+                                retry_verdict = dict(retry_verdict, model_agrees=agrees)
+                                if agrees is False:
+                                    perf_metrics.incr("self_check_rejections")
+                                    retry_verdict = {"status": "rejected", "reasons": ["model_check_disagrees"]}
+                            if retry_verdict["status"] == "rejected":
+                                import answer_verifier
+                                perf_metrics.incr("verification_rejections")
+                                last_err = "Verification failed: " + ", ".join(retry_verdict["reasons"])
+                                correction_hint = answer_verifier.correction_hint(retry_verdict["reasons"])
+                                perf_metrics.incr(f"retry_failure.{_failure_label(last_err)}")
+                                continue
+                            verdict = retry_verdict
                             q_json = val_retry
                             _safe_progress_callback(
                                 progress_callback,
@@ -1383,7 +1628,16 @@ def generate_quiz_local(
                 q_json["question_id"] = f"Q{item_overall_idx}"
                 q_json["source_page"] = source_page
                 q_json["source_section"] = source_section
+                q_json["source_passage_id"] = f"P{meta['passage_index'] + 1}"
+                if verdict and verdict.get("status"):
+                    import answer_verifier
+                    q_json["verification_status"] = answer_verifier.combine_status(
+                        verdict["status"], verdict.get("model_agrees")
+                    )
+                    q_json["verification_notes"] = list(verdict.get("reasons") or [])
+                    perf_metrics.incr(f"verification_status.{q_json['verification_status']}")
                 existing_texts.append(q_json["question"].strip())
+                passage_questions.setdefault(meta["passage_index"], []).append(q_json["question"].strip())
                 generated_questions.append(q_json)
             else:
                 errors.append(f"Question {item_overall_idx} ({qtype}): {last_err or 'Unknown generation error'}")
@@ -1476,12 +1730,16 @@ def generate_quiz_local_batched(
     max_batch_size: int = LOCAL_MAX_QUESTIONS,
     load_in_4bit: Optional[bool] = None,
     min_success_ratio: Optional[float] = None,
+    exclude_questions: Optional[List[str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     Orchestrates multi-batch quiz generation using the local fine-tuned model.
     Enforces per-batch safety limit (max_batch_size <= 8) while allowing users
     to request larger quizzes (e.g. 15 or 20 questions) without manual splitting.
+    exclude_questions: question texts from earlier attempts; candidates duplicating them
+    are rejected and regenerated by the existing dedup/retry path (never returned).
     """
+    prior = [{"question": t} for t in (exclude_questions or []) if str(t).strip()]
     if target_count < 1:
         return None, "LOCAL_INVALID_REQUEST: target_count must be at least 1."
     if target_count > MAX_SUPPORTED_QUESTIONS:
@@ -1533,7 +1791,7 @@ def generate_quiz_local_batched(
             target_types=b_types,
             type_counts=b_type_counts,
             adapter_path=adapter_path,
-            existing_questions=all_questions,
+            existing_questions=prior + all_questions,
             start_idx=planned_start_idx,
             load_in_4bit=load_in_4bit,
             progress_callback=progress_callback,

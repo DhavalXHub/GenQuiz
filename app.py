@@ -46,6 +46,10 @@ from conversational_agent import (
 )
 import perf_metrics
 
+from answer_verifier import STATUS_LABELS as VERIFICATION_LABELS
+from diagnostic_ui import render_diagnostic_tab
+from adaptive_ui import render_adaptive_tab
+
 
 def _store_perf_report(previous_report: Optional[Dict[str, Any]]) -> None:
     """Keep the timing report of a generation that ran in this script run (if any)."""
@@ -289,8 +293,10 @@ st.sidebar.markdown("""
 # ==============================================================================
 # MAIN NAVIGATION TABS
 # ==============================================================================
-tab_quiz, tab_dataset, tab_about = st.tabs([
+tab_quiz, tab_diag, tab_adaptive, tab_dataset, tab_about = st.tabs([
     "🎯 Quiz Generator & Assessment",
+    "🩺 Diagnostic Assessment",
+    "📈 Adaptive Learning",
     "📚 Our Dataset (Engineering & Quality)",
     "📖 Project Methodology & Architecture"
 ])
@@ -687,7 +693,7 @@ with tab_quiz:
             st.dataframe(pd.DataFrame(_rows), use_container_width=True, hide_index=True)
             _extra = {k: v for k, v in _perf.get("wall", {}).items()}
             _extra.update({k: v for k, v in _counters.items() if k not in ("retry_attempts", "parallel_micro_batches")})
-            for _k in ("peak_gpu_allocated_mb", "peak_gpu_reserved_mb", "gpu_name", "error_type", "post_validation_rejected", "cloud_finish_reason"):
+            for _k in ("lora_merged", "lora_merge_s", "lora_merge_error", "peak_gpu_allocated_mb", "peak_gpu_reserved_mb", "gpu_name", "error_type", "post_validation_rejected", "cloud_finish_reason"):
                 if _k in _meta:
                     _extra[_k] = _meta[_k]
             if _extra:
@@ -811,6 +817,9 @@ with tab_quiz:
                         st.markdown(f"##### Question {i} &nbsp;•&nbsp; `{q.question_type}` &nbsp;•&nbsp; *{q.difficulty}*")
                         if source_label:
                             st.caption(f"📍 **Source:** `{source_label}`")
+                        _vlabel = VERIFICATION_LABELS.get(getattr(q, "verification_status", None) or "")
+                        if _vlabel:
+                            st.caption(_vlabel)
                     with col_card_hdr2:
                         if q.is_saved_dataset:
                             st.caption("💾 Saved CSV Item")
@@ -917,6 +926,8 @@ with tab_quiz:
                             st.markdown(f"⚠️ *Key concepts missed:* {', '.join(miss_concepts)}")
 
                     st.info(f"💡 **Document Explanation:** {item['explanation']}")
+                    if item.get("evidence"):
+                        st.caption(f"📄 **Source evidence:** “{item['evidence']}”")
                     src_label = format_question_source_label(item.get("source_page"), item.get("source_section"))
 
                     if src_label:
@@ -970,6 +981,17 @@ with tab_quiz:
                     mime="application/pdf",
                     use_container_width=True
                 )
+
+
+# ==============================================================================
+# TAB: DIAGNOSTIC ASSESSMENT (topic-wise knowledge analysis)
+# ==============================================================================
+with tab_diag:
+    render_diagnostic_tab(llm_service, provider_name, provider_info, st.session_state.dataset_manager)
+
+# Must render after the Diagnostic tab: it uses the document chosen there (learning_context)
+with tab_adaptive:
+    render_adaptive_tab(llm_service, provider_name, provider_info, st.session_state.dataset_manager)
 
 
 # ==============================================================================

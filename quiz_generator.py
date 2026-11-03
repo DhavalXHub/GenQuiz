@@ -279,6 +279,11 @@ class GeneratedQuestion(BaseModel):
     is_saved_dataset: bool = False
     source_page: Optional[int] = None
     source_section: Optional[str] = None
+    # Internal grounding / verification metadata (see answer_verifier)
+    source_passage_id: Optional[str] = None
+    evidence: Optional[str] = None
+    verification_status: Optional[str] = None
+    verification_notes: List[str] = []
 
     @field_validator("question_type")
     def validate_type(cls, v):
@@ -564,7 +569,9 @@ class QuizGenerator:
             "4. PROVENANCE ATTRIBUTION: The context contains passage markers like '=== [Source: Page X | Section: Y] ===' or '=== [Source: Section: Y] ==='. "
             "For each question, specify the exact 'source_page' (integer or null if unpaged) and 'source_section' (string) matching the marker where the supporting evidence is located. "
             "If no page number is present in the marker, set source_page to null. If no marker is present or the attribution is uncertain, set both fields to null. Never invent or hallucinate page numbers.\n"
-            "5. STRUCTURED JSON OUTPUT: You MUST return a single valid JSON object strictly matching this schema:\n"
+            "5. EVIDENCE: Each question must test one fact stated explicitly in the PDF excerpt. Copy the supporting sentence "
+            "word for word into 'evidence'. Exactly one option may be correct; the other options must be clearly wrong according to the excerpt.\n"
+            "6. STRUCTURED JSON OUTPUT: You MUST return a single valid JSON object strictly matching this schema:\n"
             "{\n"
             '  "title": "Quiz Title",\n'
             '  "topic": "Topic Name",\n'
@@ -580,7 +587,8 @@ class QuizGenerator:
             '      "topic": "Subtopic or chapter name",\n'
             '      "difficulty": "Easy" | "Medium" | "Hard",\n'
             '      "source_page": 1,\n'
-            '      "source_section": "Exact section name from marker or null"\n'
+            '      "source_section": "Exact section name from marker or null",\n'
+            '      "evidence": "Exact sentence copied from the PDF excerpt that supports the correct answer"\n'
             '    }\n'
             '  ]\n'
             "}\n\n"
@@ -594,11 +602,14 @@ class QuizGenerator:
         user_prompt: str,
         force_demo: bool = False,
         progress_callback: Optional[Any] = None,
+        exclude_questions: Optional[List[str]] = None,
     ) -> GeneratedQuiz:
         """
         Instrumented entry point: records per-stage timings (see perf_metrics)
         around the unchanged generation pipeline in `_generate_quiz_impl`.
         The report is available afterwards via `perf_metrics.last_report()`.
+        exclude_questions: question texts from earlier attempts that must not be repeated
+        (enforced by the existing duplicate checks; used by adaptive practice).
         """
         # Defensive lookups: instrumentation must never break generation
         provider = "demo" if force_demo else getattr(self.llm_service, "provider", None)
@@ -614,6 +625,7 @@ class QuizGenerator:
                 user_prompt,
                 force_demo=force_demo,
                 progress_callback=progress_callback,
+                exclude_questions=exclude_questions,
             )
             perf_metrics.set_meta(delivered_count=len(quiz.questions))
             return quiz
@@ -624,6 +636,7 @@ class QuizGenerator:
         user_prompt: str,
         force_demo: bool = False,
         progress_callback: Optional[Any] = None,
+        exclude_questions: Optional[List[str]] = None,
     ) -> GeneratedQuiz:
         """
         Main generation pipeline:
@@ -733,7 +746,10 @@ class QuizGenerator:
         if self.llm_service.provider == "local":
             from local_model_service import generate_quiz_local_batched, get_adapter_status
             status = get_adapter_status()
+            # Exclusions are passed only when present, keeping the original call unchanged otherwise
+            local_kwargs = {"exclude_questions": exclude_questions} if exclude_questions else {}
             parsed_json, error_msg = generate_quiz_local_batched(
+                **local_kwargs,
                 pdf_context=pdf_context_text,
                 target_count=target_count,
                 target_topic=target_topic,
@@ -767,6 +783,10 @@ class QuizGenerator:
                 f"AUTHORITATIVE PDF CONTENT:\n{pdf_context_text}\n\n"
                 f"Generate exactly {target_count} questions based strictly on the above PDF excerpt. Return valid JSON only."
             )
+            if exclude_questions:
+                user_message += "\n\nDo not repeat or rephrase these previously asked questions:\n" + "\n".join(
+                    f"- {t}" for t in exclude_questions[:30]
+                )
 
             if progress_callback:
                 from local_model_service import _safe_progress_callback
@@ -812,88 +832,46 @@ class QuizGenerator:
             skipped_invalid: List[str] = []
             valid_markers = extract_valid_source_markers(pdf_context_text)
 
-            for i, q in enumerate(questions_data, 1):
-                qid = q.get("question_id") or f"Q{i}"
-                qtype = q.get("question_type", "MCQ")
+            raw_validated.extend(self._validate_question_dicts(
+                questions_data, target_topic, target_diff, pdf_context_text, valid_markers, skipped_invalid
+            ))
 
-                opts = q.get("options")
-                if qtype == "MCQ":
-                    if isinstance(opts, list) and len(opts) >= 4:
-                        opts = {"A": opts[0], "B": opts[1], "C": opts[2], "D": opts[3]}
-                    elif not isinstance(opts, dict) or len(opts) < 4:
-                        # Cannot silently invent MCQ options — skip this question
-                        skipped_invalid.append(
-                            f"{qid}: MCQ options missing or incomplete — skipped"
-                        )
-                        continue
-                else:
-                    opts = None
+            # ── Verification stage (dedup + source checks + optional batched model check) ──
+            verify_stats: Dict[str, Any] = {}
+            with perf_metrics.stage("verification"):
+                raw_validated = self._verify_questions(
+                    raw_validated, pdf_context_text, [], verify_stats, exclude_texts=exclude_questions
+                )
 
-                ans = str(q.get("correct_answer", "")).strip()
-                if qtype == "MCQ" and opts:
-                    # Clean common letter prefixes like "Option A", "A)", "A."
-                    cleaned_prefix = re.sub(r"^(?:option\s+)?([A-Da-d])[\)\.:\s].*$", r"\1", ans).strip()
-                    if cleaned_prefix.upper() in ["A", "B", "C", "D"]:
-                        ans = cleaned_prefix.upper()
-                    else:
-                        # If answer is text matching an option, convert to letter
-                        for letter, text in opts.items():
-                            if ans.lower() == text.lower() or ans.lower() == f"({letter.lower()})":
-                                ans = letter
-                                break
-                    if ans.upper() in ["A", "B", "C", "D"]:
-                        ans = ans.upper()
-                    else:
-                        skipped_invalid.append(
-                            f"{qid}: MCQ correct_answer '{ans}' is not a valid option letter — skipped"
-                        )
-                        continue
-
-                elif qtype == "True/False":
-                    ans = "True" if "true" in ans.lower() else "False"
-
-                try:
-                    q_text = str(q.get("question", "")).strip()
-                    q_expl = str(q.get("explanation", "")).strip() or "See source document."
-                    validate_question_answer_alignment(
-                        question=q_text,
-                        correct_answer=ans,
-                        qtype=qtype,
-                        options=opts,
-                        explanation=q_expl,
-                        context=pdf_context_text
+                # Cloud path: one bounded top-up call to replace rejected/duplicate questions
+                shortfall = target_count - len(raw_validated)
+                if (shortfall > 0 and self.llm_service.provider in ("groq", "openai")
+                        and (verify_stats.get("rejected") or verify_stats.get("duplicates_removed"))):
+                    verify_stats["top_up_requested"] = shortfall
+                    avoid = "\n".join([f"- {q.question}" for q in raw_validated]
+                                      + [f"- {t}" for t in (exclude_questions or [])])
+                    topup_json, topup_err = self.llm_service.generate_json(
+                        system_prompt=self.build_system_prompt(few_shot_examples),
+                        user_prompt=(
+                            f"AUTHORITATIVE PDF CONTENT:\n{pdf_context_text}\n\n"
+                            f"Generate exactly {shortfall} NEW {target_diff} questions on {target_topic} "
+                            f"({', '.join(target_types)}), each testing a fact stated explicitly in the PDF content. "
+                            f"Do not repeat or rephrase these existing questions:\n{avoid}\n\nReturn valid JSON only."
+                        ),
+                        temperature=0.25,
+                        max_tokens=max(1500, shortfall * 400),
                     )
-
-                    # Validate and sanitize model-reported provenance against context markers
-                    raw_p = q.get("source_page")
-                    raw_s = q.get("source_section")
-                    clean_p, clean_s = validate_and_clean_provenance(raw_p, raw_s, valid_markers)
-
-                    if raw_p is not None and clean_p is None:
-                        skipped_invalid.append(
-                            f"{qid}: Model-reported source reference (Page {raw_p}) was invalid or nonexistent — sanitized to null"
+                    if not topup_err and isinstance(topup_json, dict):
+                        extra = self._validate_question_dicts(
+                            topup_json.get("questions", []), target_topic, target_diff,
+                            pdf_context_text, valid_markers, skipped_invalid, start_index=len(raw_validated) + 1,
                         )
-                    elif raw_s is not None and clean_s is None:
-                        skipped_invalid.append(
-                            f"{qid}: Model-reported source section ({raw_s}) was invalid or nonexistent — sanitized to null"
+                        added = self._verify_questions(
+                            extra, pdf_context_text, raw_validated, verify_stats, exclude_texts=exclude_questions
                         )
-
-                    validated_q = GeneratedQuestion(
-                        question_id=qid,
-                        question=q_text,
-                        question_type=qtype,
-                        options=opts,
-                        correct_answer=ans,
-                        explanation=q_expl,
-                        topic=str(q.get("topic", target_topic)),
-                        difficulty=str(q.get("difficulty", target_diff)),
-                        is_saved_dataset=False,
-                        source_page=clean_p,
-                        source_section=clean_s,
-                    )
-                    raw_validated.append(validated_q)
-                except Exception as pydantic_err:
-                    skipped_invalid.append(f"{qid}: validation failed — {pydantic_err}")
+                        verify_stats["top_up_accepted"] = len(added)
+                        raw_validated.extend(added)
+            perf_metrics.set_meta(verification=verify_stats or None)
 
             if skipped_invalid:
                 import logging
@@ -927,6 +905,21 @@ class QuizGenerator:
             ]
             if partial_delivery_note:
                 validation_notes.append(f"Batch Delivery Notice: {partial_delivery_note}")
+            status_counts: Dict[str, int] = {}
+            for vq in validated_questions:
+                if vq.verification_status:
+                    status_counts[vq.verification_status] = status_counts.get(vq.verification_status, 0) + 1
+            if status_counts or verify_stats:
+                parts = [f"{n} {s.replace('_', ' ')}" for s, n in sorted(status_counts.items())]
+                rejected = verify_stats.get("rejected", [])
+                if rejected:
+                    parts.append(f"{len(rejected)} rejected/regenerated ({', '.join(sorted(set(rejected)))})")
+                if verify_stats.get("duplicates_removed"):
+                    parts.append(f"{verify_stats['duplicates_removed']} duplicates removed")
+                validation_notes.append(
+                    "Answer Verification: " + "; ".join(parts) + ". Automated checks compare answers with the "
+                    "source text; they reduce but do not eliminate incorrect answer keys."
+                )
             if topic_warning:
                 validation_notes.append(f"Grounding Notice: {topic_warning}")
             if missing_topics:
@@ -971,6 +964,188 @@ class QuizGenerator:
 
         except Exception as ve:
             raise ValueError(f"Failed to validate LLM output structure: {str(ve)}")
+
+    def _model_checker(self) -> Optional[LLMService]:
+        """LLM used for the batched verification check, or None (see answer_verifier.model_verifier_mode)."""
+        import answer_verifier
+        provider = getattr(self.llm_service, "provider", None)
+        if answer_verifier.model_verifier_mode(provider) != "cloud":
+            return None
+        if provider in ("groq", "openai"):
+            return self.llm_service  # same provider that already received the PDF excerpt
+        if provider == "local":
+            # Explicit opt-in (QUIZ_VERIFIER=cloud): sends passages to the configured cloud provider
+            for cloud in ("groq", "openai"):
+                svc = LLMService(provider=cloud)
+                if svc.has_active_credentials():
+                    return svc
+        return None
+
+    def _verify_questions(
+        self,
+        questions: List[GeneratedQuestion],
+        pdf_context_text: str,
+        existing: List[GeneratedQuestion],
+        stats: Dict[str, Any],
+        exclude_texts: Optional[List[str]] = None,
+    ) -> List[GeneratedQuestion]:
+        """
+        Verification stage: drop duplicates, run deterministic source checks on questions not
+        already verified during local generation, then one batched model check (when enabled).
+        Returns the accepted questions; records counts/reasons in `stats`.
+        """
+        import answer_verifier
+        from local_model_service import are_questions_duplicate, parse_context_passages
+
+        kept: List[GeneratedQuestion] = []
+        for q in questions:
+            prior = [o.question for o in existing + kept] + list(exclude_texts or [])
+            if any(are_questions_duplicate(q.question, other) for other in prior):
+                stats["duplicates_removed"] = stats.get("duplicates_removed", 0) + 1
+                continue
+            kept.append(q)
+        if not answer_verifier.verification_enabled():
+            return kept
+
+        passages = parse_context_passages(pdf_context_text)
+
+        def _passage_for(q: GeneratedQuestion) -> str:
+            pid = q.source_passage_id or ""
+            if pid.startswith("P") and pid[1:].isdigit() and 0 < int(pid[1:]) <= len(passages):
+                return passages[int(pid[1:]) - 1]["text"]
+            return pdf_context_text
+
+        accepted: List[GeneratedQuestion] = []
+        for q in kept:
+            if q.verification_status is None:  # not verified during generation (cloud path)
+                verdict = answer_verifier.verify_against_source(q.model_dump(), _passage_for(q))
+                q.verification_status = verdict["status"]  # advisory: never rejects
+                q.verification_notes = list(verdict["reasons"])
+            accepted.append(q)
+
+        checker = self._model_checker()
+        if checker is not None and accepted:
+            shared = pdf_context_text if any(not q.source_passage_id for q in accepted) else None
+            verdicts = answer_verifier.llm_verify_batch(
+                checker,
+                [{"id": str(i), "source": _passage_for(q), "question": q.question,
+                  "question_type": q.question_type, "options": q.options,
+                  "correct_answer": q.correct_answer, "explanation": q.explanation}
+                 for i, q in enumerate(accepted)],
+                shared_source=shared,
+            )
+            checked: List[GeneratedQuestion] = []
+            for q, v in zip(accepted, verdicts):
+                if v is None:
+                    stats["model_check_unavailable"] = stats.get("model_check_unavailable", 0) + 1
+                elif not v["agrees"]:
+                    stats.setdefault("rejected", []).extend(v["reasons"])
+                    continue
+                else:
+                    q.verification_status = answer_verifier.combine_status(q.verification_status, True)
+                checked.append(q)
+            accepted = checked
+        return accepted
+
+    def _validate_question_dicts(
+        self,
+        questions_data: List[Dict[str, Any]],
+        target_topic: str,
+        target_diff: str,
+        pdf_context_text: str,
+        valid_markers: List[Dict[str, Any]],
+        skipped_invalid: List[str],
+        start_index: int = 1,
+    ) -> List[GeneratedQuestion]:
+        """Structural / alignment / provenance validation of raw question dicts (local or cloud)."""
+        validated: List[GeneratedQuestion] = []
+        for i, q in enumerate(questions_data, start_index):
+            qid = q.get("question_id") or f"Q{i}"
+            qtype = q.get("question_type", "MCQ")
+
+            opts = q.get("options")
+            if qtype == "MCQ":
+                if isinstance(opts, list) and len(opts) >= 4:
+                    opts = {"A": opts[0], "B": opts[1], "C": opts[2], "D": opts[3]}
+                elif not isinstance(opts, dict) or len(opts) < 4:
+                    # Cannot silently invent MCQ options — skip this question
+                    skipped_invalid.append(
+                        f"{qid}: MCQ options missing or incomplete — skipped"
+                    )
+                    continue
+            else:
+                opts = None
+
+            ans = str(q.get("correct_answer", "")).strip()
+            if qtype == "MCQ" and opts:
+                # Clean common letter prefixes like "Option A", "A)", "A."
+                cleaned_prefix = re.sub(r"^(?:option\s+)?([A-Da-d])[\)\.:\s].*$", r"\1", ans).strip()
+                if cleaned_prefix.upper() in ["A", "B", "C", "D"]:
+                    ans = cleaned_prefix.upper()
+                else:
+                    # If answer is text matching an option, convert to letter
+                    for letter, text in opts.items():
+                        if ans.lower() == text.lower() or ans.lower() == f"({letter.lower()})":
+                            ans = letter
+                            break
+                if ans.upper() in ["A", "B", "C", "D"]:
+                    ans = ans.upper()
+                else:
+                    skipped_invalid.append(
+                        f"{qid}: MCQ correct_answer '{ans}' is not a valid option letter — skipped"
+                    )
+                    continue
+
+            elif qtype == "True/False":
+                ans = "True" if "true" in ans.lower() else "False"
+
+            try:
+                q_text = str(q.get("question", "")).strip()
+                q_expl = str(q.get("explanation", "")).strip() or "See source document."
+                validate_question_answer_alignment(
+                    question=q_text,
+                    correct_answer=ans,
+                    qtype=qtype,
+                    options=opts,
+                    explanation=q_expl,
+                    context=pdf_context_text
+                )
+
+                # Validate and sanitize model-reported provenance against context markers
+                raw_p = q.get("source_page")
+                raw_s = q.get("source_section")
+                clean_p, clean_s = validate_and_clean_provenance(raw_p, raw_s, valid_markers)
+
+                if raw_p is not None and clean_p is None:
+                    skipped_invalid.append(
+                        f"{qid}: Model-reported source reference (Page {raw_p}) was invalid or nonexistent — sanitized to null"
+                    )
+                elif raw_s is not None and clean_s is None:
+                    skipped_invalid.append(
+                        f"{qid}: Model-reported source section ({raw_s}) was invalid or nonexistent — sanitized to null"
+                    )
+
+                validated_q = GeneratedQuestion(
+                    question_id=qid,
+                    question=q_text,
+                    question_type=qtype,
+                    options=opts,
+                    correct_answer=ans,
+                    explanation=q_expl,
+                    topic=str(q.get("topic", target_topic)),
+                    difficulty=str(q.get("difficulty", target_diff)),
+                    is_saved_dataset=False,
+                    source_page=clean_p,
+                    source_section=clean_s,
+                    source_passage_id=q.get("source_passage_id"),
+                    evidence=(str(q["evidence"]).strip() or None) if q.get("evidence") else None,
+                    verification_status=q.get("verification_status"),
+                    verification_notes=list(q.get("verification_notes") or []),
+                )
+                validated.append(validated_q)
+            except Exception as pydantic_err:
+                skipped_invalid.append(f"{qid}: validation failed — {pydantic_err}")
+        return validated
 
     def _harmonize_questions(
         self,

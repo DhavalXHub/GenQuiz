@@ -276,6 +276,25 @@ def is_likely_heading(line: str) -> bool:
     return False
 
 
+_INLINE_NUMBERED_HEADING = re.compile(r"^\d+(\.\d+)*\.?\s+[A-Z][^.!?;:]{2,77}$")
+
+
+def split_blocks_at_numbered_headings(block: str) -> List[str]:
+    """
+    Split a text block at numbered section headings that appear mid-block.
+    PyMuPDF often emits a whole page without blank lines, so headings such as
+    '4. Positional Encoding' would otherwise be buried inside one passage.
+    Only strict numbered headings (no sentence punctuation, <= 80 chars) split.
+    """
+    lines = block.splitlines()
+    parts: List[List[str]] = [[]]
+    for ln in lines:
+        if parts[-1] and _INLINE_NUMBERED_HEADING.match(ln.strip()):
+            parts.append([])
+        parts[-1].append(ln)
+    return ["\n".join(p).strip() for p in parts if "\n".join(p).strip()]
+
+
 def filter_running_headers_and_footers(page_texts: Any) -> Any:
     """
     Identifies and removes repeated running headers, footers, and page numbers across pages.
@@ -462,8 +481,12 @@ def segment_document_into_passages(
         current_heading = "General Overview"
         buffer_paragraphs: List[str] = []
 
-        # Split page into raw paragraph blocks
-        raw_paras = [b.strip() for b in re.split(r"\n\s*\n", raw_text) if b.strip()]
+        # Split page into raw paragraph blocks, then at inline numbered headings
+        raw_paras = [
+            sub
+            for b in re.split(r"\n\s*\n", raw_text) if b.strip()
+            for sub in split_blocks_at_numbered_headings(b.strip())
+        ]
 
         for para in raw_paras:
             para_lines = para.splitlines()
