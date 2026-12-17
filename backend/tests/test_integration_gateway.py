@@ -153,3 +153,27 @@ async def test_rejects_non_hash_document_ids():
             json={"document_ids": ["../../etc/passwd"], "question": "hello there", "provider": "extractive"},
         )
     assert r.status_code == 422
+
+
+async def test_tutor_returns_429_on_provider_rate_limit(indexed_doc, monkeypatch):
+    import llm_service
+
+    class _RateLimitedLLM:
+        def __init__(self, provider=None):
+            self.model = "fake-model"
+
+        def has_active_credentials(self):
+            return True
+
+        def generate_json(self, system_prompt, user_prompt, **kw):
+            return None, "API Rate limit reached (groq): the daily limit (tokens per day) is used up. Please try again in 2h10m."
+
+    monkeypatch.setattr(llm_service, "LLMService", _RateLimitedLLM)
+    async with _client() as c:
+        r = await c.post(
+            "/api/integration/tutor/ask",
+            headers={"X-Service-Token": TOKEN},
+            json={"document_ids": [indexed_doc], "question": "What is multi-head attention?", "provider": "groq"},
+        )
+    assert r.status_code == 429
+    assert "rate limit" in r.json()["detail"].lower()

@@ -264,7 +264,9 @@ def tutor_ask(req: TutorAskRequest) -> Dict[str, Any]:
 
     parsed, err = llm.generate_json(_SYSTEM_PROMPT, _build_user_prompt(req.question, hits), temperature=0.1, max_tokens=800)
     if err or not isinstance(parsed, dict):
-        raise HTTPException(status_code=502, detail=f"Tutor model error: {err or 'invalid response'}")
+        msg = str(err or "invalid response")
+        is_rate_limit = bool(re.search(r"rate[ _-]?limit|too many requests|\b429\b|\b(?:RPD|TPD|RPM|TPM|OTPM)\b|quota", msg, re.IGNORECASE))
+        raise HTTPException(status_code=429 if is_rate_limit else 502, detail=f"Tutor model error: {msg}")
 
     answer = str(parsed.get("answer") or "").strip()
     raw_cites = parsed.get("citations") or []
