@@ -10,6 +10,10 @@ modifying it, and adds:
   2. /api/integration/* routes used by the Academix Express gateway:
        GET  /api/integration/providers   — which inference providers are usable
        POST /api/integration/tutor/ask   — retrieval-grounded tutor answer
+       POST /api/integration/evidence/check — do evidence quotes appear in the PDF, and on which page
+  3. A Groq request guard (integration_guard.py): no hidden SDK retries, fail fast on daily
+     limits, header-based pacing and quota reporting. It patches the Groq client and
+     LLMService.generate_json in THIS process only; no GenQuiz source file is changed.
 
 Run (from D:\\GenQuiz):
     uvicorn backend.app.integration_main:app --host 127.0.0.1 --port 8001
@@ -31,6 +35,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from .config import settings
 from .main import app as genquiz_app  # the original GenQuiz app — never mutated here
+from . import integration_guard
+
+integration_guard.install()
 
 _OPEN_PATHS = {"/api/system/health"}
 # As an integration service the API is not meant for browsers: hide docs unless enabled.
@@ -101,6 +108,9 @@ def providers() -> Dict[str, Any]:
                 "cloud": name in CLOUD_PROVIDERS,
                 "model": svc.model if ok else None,
             }
+            if name == "groq" and ok:
+                # Last limits Groq reported to this process (no request is made here).
+                out[name]["quota"] = integration_guard.quota_snapshot()
         except Exception as exc:  # pragma: no cover - defensive
             out[name] = {"available": False, "cloud": name in CLOUD_PROVIDERS, "error": type(exc).__name__}
     return {"providers": out}
@@ -295,6 +305,92 @@ def _refusal(msg: str, started: float, req: TutorAskRequest, sources: Optional[l
         "retrieval": {"method": "bm25-lexical", "top_score": top_score},
         "latency_s": round(time.perf_counter() - started, 3),
     }
+
+
+# ---------------------------------------------------------------------------
+# Evidence check: is a model-written evidence quote really in the PDF? (no LLM call)
+# ---------------------------------------------------------------------------
+
+_NORM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _norm_text(text: str) -> str:
+    t = str(text or "").lower().replace("’", "'").replace("‘", "'")
+    return _NORM_RE.sub(" ", t).strip()
+
+
+def _trigrams(words: List[str]) -> set:
+    return {" ".join(words[i:i + 3]) for i in range(len(words) - 2)}
+
+
+class EvidenceItem(BaseModel):
+    evidence: Optional[str] = Field(default=None, max_length=2000)
+    page: Optional[int] = None
+
+
+class EvidenceCheckRequest(BaseModel):
+    document_id: str
+    items: List[EvidenceItem] = Field(..., min_length=1, max_length=50)
+
+    @field_validator("document_id")
+    @classmethod
+    def _doc(cls, v: str) -> str:
+        if not re.fullmatch(r"[0-9a-f]{64}", v or ""):
+            raise ValueError("document_id must be a SHA-256 hex digest")
+        return v
+
+
+# A quote counts as "close" when this share of its word trigrams occurs on one page
+# (tolerates line-break hyphenation and extraction noise, not reworded quotes).
+_CLOSE_TRIGRAM_SHARE = 0.8
+
+
+def check_evidence(pages: List[Dict[str, Any]], evidence: Optional[str], cited_page: Optional[int]) -> Dict[str, Any]:
+    ev = _norm_text(evidence or "")
+    words = ev.split()
+    if len(words) < 4:
+        return {"match": "missing", "pages": [], "share": 0.0, "page_ok": None}
+    norm_pages = [(int(p.get("page") or i + 1), _norm_text(p.get("text") or "")) for i, p in enumerate(pages)]
+    exact = [pg for pg, txt in norm_pages if ev in txt]
+    if not exact:
+        # Quote spanning a page break.
+        for (pg1, t1), (pg2, t2) in zip(norm_pages, norm_pages[1:]):
+            if ev in f"{t1[-1500:]} {t2[:1500]}":
+                exact = [pg1, pg2]
+                break
+    if exact:
+        found_pages, share, match = exact, 1.0, "exact"
+    else:
+        grams = _trigrams(words)
+        best: List[int] = []
+        share = 0.0
+        for pg, txt in norm_pages:
+            if not grams:
+                break
+            page_grams = _trigrams(txt.split())
+            sc = len(grams & page_grams) / len(grams)
+            if sc > share + 1e-9:
+                share, best = sc, [pg]
+            elif best and abs(sc - share) < 1e-9 and sc > 0:
+                best.append(pg)
+        match = "close" if share >= _CLOSE_TRIGRAM_SHARE else "not_found"
+        found_pages = best if match == "close" else []
+    page_ok = None
+    if cited_page is not None and found_pages:
+        page_ok = cited_page in found_pages
+    return {"match": match, "pages": found_pages[:5], "share": round(share, 3), "page_ok": page_ok}
+
+
+@router.post("/evidence/check")
+def evidence_check(req: EvidenceCheckRequest) -> Dict[str, Any]:
+    from pdf_processor import extract_text_from_pdf
+
+    pdf_path = settings.uploads_dir / f"{req.document_id}.pdf"
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail=f"Document {req.document_id[:12]}… not indexed")
+    data = extract_text_from_pdf(str(pdf_path), max_chars=2_000_000)
+    pages = (data.get("page_texts") or []) if data.get("is_valid") else []
+    return {"results": [check_evidence(pages, it.evidence, it.page) for it in req.items]}
 
 
 integration_api = FastAPI(title="GenQuiz Integration API", docs_url=None, redoc_url=None, openapi_url=None)
