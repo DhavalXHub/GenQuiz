@@ -15,6 +15,8 @@ from typing import Dict, Any, Optional, Union, List, Set, Tuple
 import io
 import re
 import math
+
+_PASSAGES_CACHE: Dict[str, Any] = {}
 import pymupdf
 
 
@@ -390,6 +392,45 @@ def filter_running_headers_and_footers(page_texts: Any) -> Any:
     return page_texts
 
 
+def is_title_or_metadata_passage(text: str, page_num: Optional[int] = None) -> bool:
+    """
+    Returns True if the text represents a slide title, lecture cover metadata,
+    instructor/author attribution, or lacks substantive educational content.
+    """
+    if not text:
+        return True
+    clean = text.strip()
+
+    # 1. Slide author/instructor attribution lines or headers
+    if len(clean) < 120 and re.search(r"\b(?:dr|prof|professor|doctor|instructor|lecturer)\b", clean, re.IGNORECASE):
+        words = [w for w in re.findall(r"\b[a-zA-Z]{3,}\b", clean) if w.lower() not in {"the", "and", "for", "with"}]
+        if len(words) < 15:
+            return True
+
+    # 2. Page 1 or 2 cover slide patterns (title + author name, university/course metadata)
+    if page_num in (1, 2) and len(clean) < 180:
+        if re.search(r"\b(?:dr|prof|professor|department\s+of|university|course\s+code|lecture\s+\d+|semester)\b", clean, re.IGNORECASE):
+            words = [w for w in re.findall(r"\b[a-zA-Z]{3,}\b", clean) if w.lower() not in {"the", "and", "for", "with"}]
+            if len(words) < 20:
+                return True
+
+    # 3. Copyright, rights reservation, publisher legal disclaimers, or ISBN lines
+    if re.search(r"\b(?:copyright|\(c\)|©|all\s+rights\s+reserved|published\s+by|isbn[:\s]|do\s+not\s+distribute|reproduced\s+without\s+permission)\b", clean, re.IGNORECASE):
+        words = [w for w in re.findall(r"\b[a-zA-Z]{3,}\b", clean) if w.lower() not in {"the", "and", "for", "with"}]
+        if len(words) < 30:
+            return True
+
+    # 4. Structural titles/tables of contents without sentences
+    if re.search(r"^(?:table\s+of\s+contents|agenda|course\s+overview|outline|syllabus|references)\s*$", clean, re.IGNORECASE):
+        return True
+
+    # 4. Very short stubs (< 35 characters) that are not full sentences
+    if len(clean) < 35 and not clean.endswith((".", "!", "?")):
+        return True
+
+    return False
+
+
 def segment_document_into_passages(
     page_texts: Any,
     target_passage_min_chars: int = 150,
@@ -441,7 +482,10 @@ def segment_document_into_passages(
             if isinstance(item, dict):
                 normalized_pages.append({
                     "page": item.get("page", i) if doc_has_pages else None,
-                    "text": item.get("text", "")
+                    "text": item.get("text", ""),
+                    "doc_name": item.get("doc_name"),
+                    "doc_id": item.get("doc_id"),
+                    "doc_index": item.get("doc_index"),
                 })
             else:
                 normalized_pages.append({
@@ -459,24 +503,40 @@ def segment_document_into_passages(
 
     for p in cleaned_pages:
         page_num = p.get("page") if doc_has_pages else None
+        doc_name = p.get("doc_name")
+        doc_id = p.get("doc_id")
+        doc_index = p.get("doc_index")
         raw_text = p.get("text", "").strip()
         if not raw_text:
             continue
 
-        def _make_passage(txt: str, heading: str) -> Dict[str, Any]:
+        def _make_passage(txt: str, heading: str) -> Optional[Dict[str, Any]]:
             nonlocal p_counter
-            pid = f"p{page_num}_s{p_counter}" if page_num is not None else f"s{p_counter}"
+            if not txt or not txt.strip():
+                return None
+            # Filter non-substantive title slides, author stubs, and empty metadata
+            if is_title_or_metadata_passage(txt, page_num):
+                return None
+            doc_prefix = f"d{doc_index}_" if doc_index else ""
+            pid = f"{doc_prefix}p{page_num}_s{p_counter}" if page_num is not None else f"{doc_prefix}s{p_counter}"
             item = {
                 "passage_id": pid,
                 "page": page_num,
                 "has_page_number": page_num is not None,
                 "section": heading,
                 "section_heading": heading,
-                "text": txt,
-                "char_count": len(txt),
+                "text": txt.strip(),
+                "char_count": len(txt.strip()),
+                "doc_name": doc_name,
+                "document_id": doc_id,
             }
             p_counter += 1
             return item
+
+        def _add_passage(txt: str, heading: str) -> None:
+            p_item = _make_passage(txt, heading)
+            if p_item is not None:
+                passages.append(p_item)
 
         current_heading = "General Overview"
         buffer_paragraphs: List[str] = []
@@ -496,7 +556,7 @@ def segment_document_into_passages(
                 # Flush previous buffered content under previous heading
                 if buffer_paragraphs:
                     combined = " ".join(buffer_paragraphs)
-                    passages.append(_make_passage(combined, current_heading))
+                    _add_passage(combined, current_heading)
                     buffer_paragraphs = []
                 current_heading = heading_line
                 para = "\n".join(content_lines).strip()
@@ -510,16 +570,16 @@ def segment_document_into_passages(
                 else:
                     if buffer_paragraphs:
                         combined = " ".join(buffer_paragraphs)
-                        passages.append(_make_passage(combined, current_heading))
+                        _add_passage(combined, current_heading)
                         buffer_paragraphs = []
                     if len(para) < target_passage_min_chars:
                         buffer_paragraphs.append(para)
                     else:
-                        passages.append(_make_passage(para, current_heading))
+                        _add_passage(para, current_heading)
             else:
                 if buffer_paragraphs:
                     combined = " ".join(buffer_paragraphs)
-                    passages.append(_make_passage(combined, current_heading))
+                    _add_passage(combined, current_heading)
                     buffer_paragraphs = []
 
                 # Split large paragraph at clean sentence boundaries
@@ -532,7 +592,7 @@ def segment_document_into_passages(
                         continue
                     if cur_len + len(s_clean) > target_passage_max_chars and cur_chunk:
                         chunk_text = " ".join(cur_chunk)
-                        passages.append(_make_passage(chunk_text, current_heading))
+                        _add_passage(chunk_text, current_heading)
                         cur_chunk = [s_clean]
                         cur_len = len(s_clean)
                     else:
@@ -541,11 +601,11 @@ def segment_document_into_passages(
 
                 if cur_chunk:
                     chunk_text = " ".join(cur_chunk)
-                    passages.append(_make_passage(chunk_text, current_heading))
+                    _add_passage(chunk_text, current_heading)
 
         if buffer_paragraphs:
             combined = " ".join(buffer_paragraphs)
-            passages.append(_make_passage(combined, current_heading))
+            _add_passage(combined, current_heading)
 
     return passages
 
@@ -779,14 +839,20 @@ def select_diverse_passages_mmr(
                 )
                 section_penalty = 0.0
                 cand_sec = cand.get("section") or cand.get("section_heading", "")
+                cand_doc = cand.get("doc_name")
                 if any(
                     cand.get("page") == s.get("page")
                     and cand_sec == (s.get("section") or s.get("section_heading", ""))
+                    and cand.get("doc_name") == s.get("doc_name")
                     for s in selected
                 ):
                     section_penalty = 0.15
 
-                mmr_score = (lambda_param * norm_score) - ((1.0 - lambda_param) * max_sim) - section_penalty
+                doc_diversity_bonus = 0.0
+                if cand_doc and not any(s.get("doc_name") == cand_doc for s in selected):
+                    doc_diversity_bonus = 0.08
+
+                mmr_score = (lambda_param * norm_score) - ((1.0 - lambda_param) * max_sim) - section_penalty + doc_diversity_bonus
 
             if mmr_score > best_mmr_score:
                 best_mmr_score = mmr_score
@@ -820,9 +886,17 @@ def assemble_prioritized_context(
     total_len = 0
 
     for p in selected_passages:
+        txt = p.get("text", "").strip()
+        if not txt or is_title_or_metadata_passage(txt, p.get("page")):
+            continue
         sec = p.get("section") or p.get("section_heading", "General")
         page = p.get("page")
-        if page is not None:
+        doc_name = p.get("doc_name")
+        if doc_name and page is not None:
+            header = f"=== [Source: Document: {doc_name} | Page {page} | Section: {sec}] ==="
+        elif doc_name:
+            header = f"=== [Source: Document: {doc_name} | Section: {sec}] ==="
+        elif page is not None:
             header = f"=== [Source: Page {page} | Section: {sec}] ==="
         else:
             if sec and sec.strip().lower() not in {"general", "general overview", "context"}:
@@ -1014,6 +1088,11 @@ def prioritize_topic_passages(
 
     has_page_nums = pdf_result.get("has_page_numbers")
     passages = segment_document_into_passages(raw_pages, has_page_numbers=has_page_nums)
+    if passages:
+        passages = [
+            p for p in passages
+            if p.get("text") and not is_title_or_metadata_passage(p["text"], p.get("page"))
+        ]
     if not passages or not any(p.get("text", "").strip() for p in passages):
         return {
             "prioritized_text": pdf_result.get("text", ""),

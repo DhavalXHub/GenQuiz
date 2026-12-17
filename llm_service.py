@@ -14,6 +14,8 @@ Supports:
 import os
 import json
 import re
+import random
+import time
 from typing import Dict, Any, Optional, Tuple
 from dotenv import load_dotenv
 
@@ -104,7 +106,7 @@ class LLMService:
         elif self.provider == "openai":
             self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         elif self.provider == "groq":
-            self.model = model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+            self.model = model or os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
         else:
             self.model = "Prewritten Verified Dataset"
 
@@ -261,10 +263,13 @@ class LLMService:
             self.model = "gpt-4o-mini"
         elif eff_provider == "openai" and not self.openai_key and self.groq_key:
             eff_provider = "groq"
-            self.model = "llama-3.3-70b-versatile"
+            self.model = "qwen/qwen3.8-27b"
+
+        if eff_provider == "groq" and "qwen" in self.model.lower():
+            max_tokens = min(max_tokens, 2900)
 
         perf_metrics.set_meta(cloud_provider=eff_provider, cloud_model=self.model, cloud_max_tokens=max_tokens)
-        for attempt in range(2):
+        for attempt in range(4):
             try:
                 raw_response = ""
                 perf_metrics.incr("api_attempts")
@@ -306,7 +311,8 @@ class LLMService:
                     return None, f"Unsupported LLM provider: {eff_provider}"
 
                 if not raw_response.strip():
-                    if attempt == 0:
+                    if attempt < 3:
+                        time.sleep(1.0)
                         continue
                     return None, "Received empty response from LLM provider."
 
@@ -322,10 +328,22 @@ class LLMService:
                 return None, f"JSON parsing failed: {str(jde)}"
             except Exception as e:
                 err_str = str(e)
+                if ("OTPM" in err_str or "expected output tokens exceed" in err_str) and attempt < 3:
+                    max_tokens = max(500, int(max_tokens * 0.7))
+                    time.sleep(1.5)
+                    continue
+                if ("429" in err_str or "rate limit" in err_str.lower() or "too large" in err_str.lower()) and attempt < 3:
+                    wait_match = re.search(r"(?:try again in|retry in|wait)\s+([0-9.]+)\s*s", err_str, re.IGNORECASE)
+                    if wait_match:
+                        wait_s = max(float(wait_match.group(1)) + random.uniform(1.0, 2.0), 3.0)
+                    else:
+                        wait_s = (4.0 * (1.8 ** attempt)) + random.uniform(1.0, 2.5)
+                    time.sleep(wait_s)
+                    continue
                 if "401" in err_str or "unauthorized" in err_str.lower() or "invalid_api_key" in err_str.lower():
                     return None, f"API Authentication failed ({eff_provider}). The configured API key appears invalid or expired."
                 if "429" in err_str or "rate limit" in err_str.lower():
                     return None, f"API Rate limit reached ({eff_provider}). Please wait a moment before retrying."
                 return None, f"LLM API Error ({eff_provider}): {err_str}"
 
-        return None, "Failed to obtain valid JSON from LLM after 2 attempts."
+        return None, "Failed to obtain valid JSON from LLM after 4 attempts."

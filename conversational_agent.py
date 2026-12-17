@@ -42,6 +42,7 @@ class IntentType(str, Enum):
     FOCUS_TOPIC = "focus_topic"
     EXPLAIN_ANSWER = "explain_answer"
     DOCUMENT_QA = "document_qa"
+    EDIT_QUESTIONS = "edit_questions"
     AMBIGUOUS = "ambiguous"
 
 
@@ -55,8 +56,10 @@ class ParsedIntent:
         type_counts: Optional[Dict[str, int]] = None,
         topic: Optional[str] = None,
         target_question_num: Optional[int] = None,
+        target_question_nums: Optional[List[int]] = None,
         raw_message: str = "",
         clarification_msg: Optional[str] = None,
+        new_question_type: Optional[str] = None,
     ):
         self.intent = intent
         self.count = count
@@ -65,8 +68,10 @@ class ParsedIntent:
         self.type_counts = type_counts or {}
         self.topic = topic
         self.target_question_num = target_question_num
+        self.target_question_nums = target_question_nums or ([target_question_num] if target_question_num is not None else [])
         self.raw_message = raw_message
         self.clarification_msg = clarification_msg
+        self.new_question_type = new_question_type
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -78,6 +83,7 @@ class ParsedIntent:
             "topic": self.topic,
             "target_question_num": self.target_question_num,
             "raw_message": self.raw_message,
+            "new_question_type": self.new_question_type,
         }
 
 
@@ -195,6 +201,7 @@ def classify_intent(
     current_config: Optional[Dict[str, Any]] = None,
     has_quiz: bool = False,
     has_doc: bool = False,
+    current_quiz: Optional[GeneratedQuiz] = None,
 ) -> ParsedIntent:
     """
     Rule-based semantic intent classifier for conversational quiz requests.
@@ -208,6 +215,7 @@ def classify_intent(
     cur_diff = cfg.get("current_difficulty", "Medium")
     cur_types = cfg.get("current_types", ["MCQ", "True/False", "Short Answer"])
     cur_count = cfg.get("target_count", 5)
+    has_quiz = has_quiz or (current_quiz is not None and bool(getattr(current_quiz, "questions", [])))
 
     # 1. EXPLAIN_ANSWER Intent
     # e.g., "Explain why the answer to question 2 is correct", "Explain Q1", "Why is option C correct?"
@@ -236,7 +244,97 @@ def classify_intent(
             raw_message=cleaned,
         )
 
-    # 2. ADD_QUESTIONS Intent
+    # 2. EDIT_QUESTIONS Intent
+    # e.g., "Replace question 5", "Replace questions 5 and 10 with harder questions",
+    # "Change question 3 into a scenario-based question", "Rewrite question 2 in simpler language",
+    # "Make question 4 harder", "Improve options for question 1", "Change the last question in this quiz to a True/False question."
+    edit_verb_match = bool(re.search(
+        r"\b(?:replace|change|rewrite|modify|update|regenerate|redo|re-ask|make|improve|convert|turn|switch|transform|give\s+me\s+another|another\s+version|different\s+version)\b",
+        c_low,
+    ))
+    target_q_nums = []
+    has_last_q = bool(re.search(r"\b(?:the\s+)?(?:last|final|ultimate)\s+(?:question|item|problem|q)\b", c_low))
+    has_first_q = bool(re.search(r"\b(?:the\s+)?(?:first|initial)\s+(?:question|item|problem|q)\b", c_low))
+
+    edit_new_type = None
+    if re.search(r"\b(?:to|into|as|with)\s+.*?\b(?:true[\s/]*or[\s/]*false|true[\s/]*false|t[\s/]*f|boolean)\b", c_low) or \
+       re.search(r"\b(?:true[\s/]*or[\s/]*false|true[\s/]*false|t[\s/]*f|boolean)\s+question\b", c_low):
+        edit_new_type = "True/False"
+    elif re.search(r"\b(?:to|into|as|with)\s+.*?\b(?:multiple[\s-]*choice|mcq[s]?|objective|single[\s-]*choice)\b", c_low) or \
+         re.search(r"\b(?:multiple[\s-]*choice|mcq[s]?|objective)\s+question\b", c_low):
+        edit_new_type = "MCQ"
+    elif re.search(r"\b(?:to|into|as|with)\s+.*?\b(?:short[\s-]*(?:answer|question)[s]?|brief[\s-]*(?:answer|question)[s]?|descriptive|subjective|written|open[\s-]*ended)\b", c_low) or \
+         re.search(r"\b(?:short[\s-]*(?:answer|question)[s]?|brief[\s-]*(?:answer|question)[s]?|descriptive)\s+question\b", c_low):
+        edit_new_type = "Short Answer"
+
+    if edit_verb_match:
+        # Pattern A: "questions 5 and 10", "question 5, 10", "q5 and q10"
+        multi_q = re.search(r"\b(?:questions?|q|items?)\s*#?\s*(\d{1,2})\s*(?:and|,|&|\+)\s*(?:questions?|q|items?|#)?\s*(\d{1,2})\b", c_low)
+        if multi_q:
+            target_q_nums.extend([int(multi_q.group(1)), int(multi_q.group(2))])
+        else:
+            single_matches = re.findall(r"\b(?:questions?|q|items?)\s*#?\s*(\d{1,2})\b", c_low)
+            if single_matches:
+                target_q_nums.extend([int(x) for x in single_matches])
+            ord_matches = re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)\s+(?:question|item|problem)\b", c_low)
+            if ord_matches:
+                target_q_nums.extend([int(x) for x in ord_matches])
+            word_map = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+            for w, val in word_map.items():
+                if re.search(r"\b(?:questions?|q)\s+" + re.escape(w) + r"\b", c_low):
+                    target_q_nums.append(val)
+
+        quiz_len = len(current_quiz.questions) if (current_quiz and current_quiz.questions) else (cur_count if cur_count > 5 else 10)
+        quiz_max = len(current_quiz.questions) if (current_quiz and current_quiz.questions) else MAX_SUPPORTED_QUESTIONS
+
+        if has_last_q:
+            target_q_nums.append(quiz_len)
+        elif has_first_q:
+            target_q_nums.append(1)
+        elif not target_q_nums and re.search(r"\b(?:this\s+question|current\s+question)\b", c_low):
+            target_q_nums.append(1)
+
+    # Ambiguity check for edit instructions with explicit singular question reference but missing number
+    has_singular_q_ref = bool(re.search(r"\b(?:a\s+question|one\s+question|some\s+question|a\s+q|one\s+q)\b", c_low))
+    if has_quiz and edit_verb_match and not target_q_nums and has_singular_q_ref:
+        action_str = f"convert to {edit_new_type}" if edit_new_type else "edit"
+        max_bound = len(current_quiz.questions) if (current_quiz and current_quiz.questions) else cur_count
+        return ParsedIntent(
+            intent=IntentType.AMBIGUOUS,
+            clarification_msg=f"Which question would you like to {action_str}? Please specify a question number between 1 and {max_bound}.",
+            raw_message=cleaned,
+            new_question_type=edit_new_type,
+        )
+
+    if has_quiz and edit_verb_match and target_q_nums:
+        quiz_max = len(current_quiz.questions) if (current_quiz and current_quiz.questions) else MAX_SUPPORTED_QUESTIONS
+        invalid_targets = [t for t in target_q_nums if t < 1 or t > quiz_max]
+        if invalid_targets:
+            return ParsedIntent(
+                intent=IntentType.AMBIGUOUS,
+                clarification_msg=f"Question {invalid_targets[0]} does not exist in this quiz. Please specify a question between 1 and {quiz_max}.",
+                raw_message=cleaned,
+                new_question_type=edit_new_type,
+            )
+
+        target_diff = None
+        if any(w in c_low for w in ["hard", "harder", "difficult", "advanced", "challenging"]):
+            target_diff = "Hard"
+        elif any(w in c_low for w in ["easy", "easier", "simpler", "simple"]):
+            target_diff = "Easy"
+        elif "medium" in c_low:
+            target_diff = "Medium"
+
+        return ParsedIntent(
+            intent=IntentType.EDIT_QUESTIONS,
+            target_question_num=target_q_nums[0],
+            target_question_nums=list(dict.fromkeys(target_q_nums)),
+            difficulty=target_diff,
+            new_question_type=edit_new_type,
+            raw_message=cleaned,
+        )
+
+    # 3. ADD_QUESTIONS Intent
     # e.g., "Generate 5 additional questions", "Add 3 more MCQs", "Give me 5 more", "Add 5 questions"
     m_add = re.search(
         r"\b(?:add|generate|create|make|give\s+me)\s+(\d{1,2})\s+(?:more|additional|extra|further)\b",
@@ -472,6 +570,7 @@ def handle_conversational_turn(
         current_config=conv_state,
         has_quiz=has_quiz,
         has_doc=has_doc,
+        current_quiz=current_quiz,
     )
 
     conv_state["last_intent"] = parsed.intent.value
@@ -523,6 +622,200 @@ def handle_conversational_turn(
     if not has_doc and not force_demo:
         msg = "⚠️ Please upload a valid text-based PDF document on the left before generating or modifying questions."
         return _respond(msg, current_quiz)
+
+    # Intent: EDIT_QUESTIONS
+    if parsed.intent == IntentType.EDIT_QUESTIONS:
+        if not current_quiz or not current_quiz.questions:
+            msg = "⚠️ There is no active quiz to edit. Please generate a quiz first!"
+            return _respond(msg, current_quiz)
+
+        targets = parsed.target_question_nums or ([parsed.target_question_num] if parsed.target_question_num else [1])
+        valid_targets = []
+        for t in targets:
+            if 1 <= t <= len(current_quiz.questions):
+                valid_targets.append(t)
+            else:
+                msg = f"⚠️ Question {t} does not exist in the current quiz (available: Questions 1 to {len(current_quiz.questions)})."
+                return _respond(msg, current_quiz)
+
+        # Build replacement questions only for valid_targets
+        updated_questions = list(current_quiz.questions)
+        replaced_info = []
+
+        for t_num in valid_targets:
+            t_idx = t_num - 1
+            orig_q = updated_questions[t_idx]
+
+            # Source context
+            ctx_text = None
+            src_p = orig_q.source_page
+            src_s = orig_q.source_section
+
+            if orig_q.source_passage_id and pdf_data:
+                matched = next((p for p in pdf_data.get("passages", []) if p.get("id") == orig_q.source_passage_id), None)
+                if matched:
+                    ctx_text = matched.get("text")
+                    src_p = matched.get("page", src_p)
+                    src_s = matched.get("section", src_s)
+
+            if not ctx_text and orig_q.source_page is not None and pdf_data:
+                matched = next((p for p in pdf_data.get("passages", []) if p.get("page") == orig_q.source_page), None)
+                if matched:
+                    ctx_text = matched.get("text")
+                    src_s = matched.get("section", src_s)
+
+            if not ctx_text and pdf_data:
+                prio = prioritize_topic_passages(pdf_data, f"{orig_q.topic} {orig_q.question}", max_chars=3000)
+                if prio.get("passages"):
+                    ctx_text = prio["passages"][0].get("text")
+                    src_p = src_p if src_p is not None else prio["passages"][0].get("page", 1)
+                    src_s = src_s if src_s is not None else prio["passages"][0].get("section", "Document")
+
+            if not ctx_text and pdf_data:
+                ctx_text = pdf_data.get("preview", "")[:3000]
+
+            if not ctx_text:
+                ctx_text = "Assessment context."
+
+            target_diff = parsed.difficulty or orig_q.difficulty or "Medium"
+            target_type = parsed.new_question_type or orig_q.question_type or "MCQ"
+
+            # Avoid duplicates
+            avoid_list = [q.question for q in updated_questions if q.question != orig_q.question]
+
+            # Generate replacement question
+            if force_demo or getattr(generator.llm_service, "provider", "") == "demo":
+                if target_type == "True/False":
+                    stem_val = f"In {orig_q.topic}, the documented architecture provides atomic document-level operations and flexible document schemas."
+                    opts_val = None
+                    ans_val = "True"
+                    expl_val = f"The documented architecture confirms atomic document-level operations and schema flexibility in {orig_q.topic}."
+                elif target_type == "Short Answer":
+                    stem_val = f"In the context of {orig_q.topic}, what core architectural capability is documented?"
+                    opts_val = None
+                    ans_val = "Atomic document-level operations and flexible document schemas."
+                    expl_val = f"The documented architecture supports atomic document-level operations and schema flexibility in {orig_q.topic}."
+                else:
+                    stem_val = f"In {orig_q.topic}, which principle is documented as standard architecture?"
+                    opts_val = {
+                        "A": "Atomic document-level updates with schema flexibility",
+                        "B": "Strict rigid column storage with fixed byte offsets",
+                        "C": "Random hash partitioning across all master nodes",
+                        "D": "Mandatory synchronous locking across replicas"
+                    }
+                    ans_val = "A"
+                    expl_val = "The documented architecture provides atomic document-level operations and flexible document schemas."
+
+                rep_q = GeneratedQuestion(
+                    question_id=orig_q.question_id,
+                    question=stem_val,
+                    question_type=target_type,
+                    options=opts_val,
+                    correct_answer=ans_val,
+                    explanation=expl_val,
+                    topic=orig_q.topic,
+                    difficulty=target_diff,
+                    source_page=src_p or 1,
+                    source_section=src_s or "Architecture",
+                    source_passage_id=orig_q.source_passage_id,
+                    evidence="Document confirms atomic document-level operations.",
+                    verification_status="verified",
+                    slot_index=getattr(orig_q, "slot_index", None) or t_num,
+                    expected_type=target_type,
+                )
+            else:
+                import local_model_service
+                import answer_verifier
+                adapter_status = local_model_service.get_adapter_status()
+                model, tokenizer = local_model_service.load_cached_peft_model(adapter_path=adapter_status["adapter_path"])
+                diff_l = target_diff.lower()
+                bloom = "Remember" if diff_l == "easy" else ("Analyze" if diff_l == "hard" else "Understand")
+                if "scenario" in user_message.lower():
+                    bloom = "Apply"
+
+                q_dict, err = local_model_service.generate_single_question_local(
+                    context=ctx_text,
+                    topic=orig_q.topic or "General",
+                    qtype=target_type,
+                    difficulty=target_diff,
+                    bloom_level=bloom,
+                    model=model,
+                    tokenizer=tokenizer,
+                    avoid_questions=avoid_list,
+                    pedagogical_instructions=f"User instruction: {user_message}. Generate fresh grounded question.",
+                )
+
+                if not q_dict:
+                    q_dict, err = local_model_service.generate_single_question_local(
+                        context=ctx_text,
+                        topic=orig_q.topic or "General",
+                        qtype=target_type,
+                        difficulty=target_diff,
+                        bloom_level=bloom,
+                        model=model,
+                        tokenizer=tokenizer,
+                        avoid_questions=avoid_list,
+                        pedagogical_instructions="Output valid JSON question.",
+                        correction=f"Previous attempt error: {err}",
+                    )
+
+                if q_dict:
+                    v_res = answer_verifier.verify_against_source(q_dict, ctx_text)
+                    rep_q = GeneratedQuestion(
+                        question_id=orig_q.question_id,
+                        question=str(q_dict.get("question", "")).strip(),
+                        question_type=target_type,
+                        options=q_dict.get("options") if target_type == "MCQ" else None,
+                        correct_answer=str(q_dict.get("correct_answer", "")).strip(),
+                        explanation=str(q_dict.get("explanation", "")).strip() or orig_q.explanation,
+                        topic=orig_q.topic,
+                        difficulty=target_diff,
+                        source_page=src_p,
+                        source_section=src_s,
+                        source_passage_id=orig_q.source_passage_id,
+                        evidence=v_res.get("evidence"),
+                        verification_status=v_res.get("status"),
+                        verification_notes=v_res.get("reasons", []),
+                        slot_index=getattr(orig_q, "slot_index", None) or t_num,
+                        expected_type=target_type,
+                    )
+                else:
+                    msg = f"❌ Could not generate replacement for Question {t_num}: {err}"
+                    return _respond(msg, current_quiz)
+
+            updated_questions[t_idx] = rep_q
+            replaced_info.append(f"- **Question {t_num}** replaced (Type: `{target_type}`, Difficulty: `{target_diff}`)")
+
+        # Create updated GeneratedQuiz
+        new_quiz = GeneratedQuiz(
+            title=current_quiz.title,
+            topic=current_quiz.topic,
+            difficulty=current_quiz.difficulty,
+            questions=updated_questions,
+            source_grounding=current_quiz.source_grounding,
+            dataset_example_ids=current_quiz.dataset_example_ids,
+            is_demo_mode=current_quiz.is_demo_mode,
+            generation_note=f"In-place edited {len(valid_targets)} question(s).",
+            topic_warning=current_quiz.topic_warning,
+            validation_notes=current_quiz.validation_notes,
+            selected_sections=current_quiz.selected_sections,
+            topic_coverage=current_quiz.topic_coverage,
+            missing_topics=current_quiz.missing_topics,
+            assessment_spec=getattr(current_quiz, "assessment_spec", None),
+            slot_allocations=getattr(current_quiz, "slot_allocations", None),
+            missing_slots=getattr(current_quiz, "missing_slots", None),
+            type_allocation={q.question_type: sum(1 for x in updated_questions if x.question_type == q.question_type) for q in updated_questions if q.question_type},
+        )
+
+        unchanged_count = len(updated_questions) - len(valid_targets)
+        target_str = ", ".join(f"#{t}" for t in valid_targets)
+        msg = (
+            f"⚡ **In-Place Question Editing Completed!**\n\n"
+            f"Replaced question(s) {target_str} while preserving the other {unchanged_count} question(s) exactly:\n"
+            + "\n".join(replaced_info)
+            + f"\n\n*Zero full-quiz regeneration was triggered.* The updated questions are ready in your quiz viewer below."
+        )
+        return _respond(msg, new_quiz)
 
     # Intent 4: ADD_QUESTIONS
     if parsed.intent == IntentType.ADD_QUESTIONS:

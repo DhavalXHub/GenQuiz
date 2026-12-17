@@ -11,11 +11,12 @@ Features:
 - Pydantic schema validation for generated question outputs
 """
 
+import os
 import re
 import time
 from typing import List, Dict, Any, Optional, Tuple
 import pandas as pd
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 from dataset import DatasetManager
 from llm_service import LLMService
 from pdf_processor import prioritize_topic_passages
@@ -33,7 +34,28 @@ class TopicMismatchError(ValueError):
         self.warning = warning
 
 
-MAX_SUPPORTED_QUESTIONS = 50
+MAX_SUPPORTED_QUESTIONS = int(os.getenv("MAX_SUPPORTED_QUESTIONS", "100"))
+
+# ---------------------------------------------------------------------------
+# Strict Grounding & Relevance Rejection Filters
+# ---------------------------------------------------------------------------
+UNSUPPORTED_AUTHOR_REGEX = re.compile(
+    r"\b(?:dr|prof|professor|doctor|author|lecturer|instructor|speaker)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+"
+    r"(?:recommend|recommended|recommends|choose|chose|chooses|advocate|advocated|advocates|state|stated|states|"
+    r"prefer|preferred|prefers|suggest|suggested|suggests|select|selected|selects|argue|argued|argues|"
+    r"believe|believed|believes|advise|advised|advises|guideline|opinion|advice|choice)\b|"
+    r"\b(?:why\s+did|why\s+does|what\s+does|which\s+does|how\s+does|did|according\s+to|what\s+reasons?\s+did)\s+"
+    r"(?:dr|prof|professor|doctor|author|lecturer|instructor|speaker)\.?(?:\s+|$)|"
+    r"\bwhy\s+(?:dr|prof|professor|doctor|author|lecturer|instructor)\.?\s+[A-Z][a-z]+",
+    re.IGNORECASE,
+)
+
+IRRELEVANT_FILE_FORMAT_REGEX = re.compile(
+    r"(?:^|[\s\"'\(])(?:\.pdf|\.docx|\.txt|\.pptx|\.xlsx|\.csv)\b|"
+    r"\b(?:file\s+extension|file\s+format|use\s+the\s+['\"]?\.?\w{3,4}['\"]?\s+extension)\b|"
+    r"\b(?:upload\s+(?:mechanics|pdf|document)|adobe\s+acrobat|pdf\s+(?:reader|viewer|software|metadata|structure))\b",
+    re.IGNORECASE,
+)
 
 # Generic option placeholders that must be rejected
 _GENERIC_MCQ_OPTIONS_SET = frozenset([
@@ -91,6 +113,25 @@ def validate_question_answer_alignment(
     if not a_clean:
         raise ValueError("Correct answer cannot be empty.")
 
+    # Reject unsupported author attributions
+    if UNSUPPORTED_AUTHOR_REGEX.search(q_clean):
+        raise ValueError(
+            f"Unsupported author attribution in question: '{q_clean}'. "
+            "Questions must test technical concepts and facts from the text, not author opinions or recommendations."
+        )
+
+    # Reject irrelevant file format / software questions
+    if IRRELEVANT_FILE_FORMAT_REGEX.search(q_clean):
+        ctx_has_format = False
+        if context:
+            c_low = context.lower()
+            ctx_has_format = any(t in c_low for t in [".pdf", ".docx", ".txt", "file extension", "adobe acrobat", "file format"])
+        if not ctx_has_format:
+            raise ValueError(
+                f"Irrelevant file format or metadata question: '{q_clean}'. "
+                "Questions about file extensions or PDF mechanics are not present in source context."
+            )
+
     # 1. MCQ Validation
     if qtype == "MCQ":
         if not isinstance(options, dict) or set(options.keys()) != {"A", "B", "C", "D"}:
@@ -113,11 +154,23 @@ def validate_question_answer_alignment(
 
     # 2. True/False Validation
     elif qtype == "True/False":
+        if re.search(r"_{2,}", q_clean):
+            raise ValueError(f"True/False question stem must be a declarative statement, but contains fill-in-the-blank syntax: '{q_clean}'.")
+        if re.search(r"\b(?:option\s+)?[A-D][\)\.:]\s+", q_clean, re.IGNORECASE):
+            raise ValueError("True/False question stem contains multiple-choice option markers.")
+        if q_clean.strip().endswith("?") and q_clean.lower().startswith(("what ", "which ", "how ", "why ", "where ", "when ", "who ")):
+            raise ValueError(f"True/False question stem cannot be an open interrogative question: '{q_clean}'.")
         if a_clean.lower() not in {"true", "false"}:
             raise ValueError(f"True/False correct_answer must be 'True' or 'False'; got '{a_clean}'.")
 
     # 3. Short Answer Validation
     elif qtype == "Short Answer":
+        if re.search(
+            r"\b(?:summarize\s+(?:the\s+)?(?:main\s+point|first\s+page)|overview\s+of\s+(?:the\s+)?pdf|read\s+(?:the\s+)?document)\b",
+            q_clean,
+            re.IGNORECASE,
+        ):
+            raise ValueError(f"Short answer question is a generic meta-instruction: '{q_clean}'.")
         if len(a_clean) < 2 or a_clean.lower() in {"...", "…", "none", "n/a", "placeholder"}:
             raise ValueError(f"Short answer expected answer is too short or placeholder: '{a_clean}'")
 
@@ -160,29 +213,32 @@ def validate_question_answer_alignment(
 
 def extract_valid_source_markers(context_text: str) -> List[Dict[str, Any]]:
     """
-    Extracts all valid (page, section) markers actually present in the context text.
+    Extracts all valid (document, page, section) markers actually present in the context text.
     Matches:
+      === [Source: Document: Z | Page X | Section: Y] ===
+      === [Source: Document: Z | Section: Y] ===
       === [Source: Page X | Section: Y] ===
       === [Source: Section: Y] ===
     """
     if not context_text:
         return []
     pattern = re.compile(
-        r"===\s*\[Source:\s*(?:Page\s+(\d+)\s*\|\s*Section:\s*([^\]]+)|Section:\s*([^\]]+))\]\s*===",
+        r"===\s*\[Source:\s*(?:Document:\s*([^|\]]+)\s*\|\s*)?(?:Page\s+(\d+)\s*\|\s*Section:\s*([^\]]+)|Section:\s*([^\]]+))\]\s*===",
         re.IGNORECASE,
     )
     markers = []
     for match in pattern.finditer(context_text):
-        if match.group(1) is not None:
+        doc_name = match.group(1).strip() if match.group(1) else None
+        if match.group(2) is not None:
             try:
-                page_num = int(match.group(1))
-                section_name = match.group(2).strip()
-                markers.append({"page": page_num, "section": section_name})
+                page_num = int(match.group(2))
+                section_name = match.group(3).strip()
+                markers.append({"document": doc_name, "page": page_num, "section": section_name})
             except (ValueError, TypeError):
                 continue
-        elif match.group(3) is not None:
-            section_name = match.group(3).strip()
-            markers.append({"page": None, "section": section_name})
+        elif match.group(4) is not None:
+            section_name = match.group(4).strip()
+            markers.append({"document": doc_name, "page": None, "section": section_name})
     return markers
 
 
@@ -190,14 +246,16 @@ def validate_and_clean_provenance(
     raw_page: Any,
     raw_section: Any,
     valid_markers: List[Dict[str, Any]],
-) -> Tuple[Optional[int], Optional[str]]:
+    raw_doc: Any = None,
+    return_doc: bool = False,
+):
     """
-    Validates model-reported source page and section against the actual
+    Validates model-reported source page, section, and optional document against the actual
     source markers provided in the context request.
 
     Rules:
     - Never invent page numbers or section names.
-    - If valid_markers is empty: returns (None, None).
+    - If valid_markers is empty: returns (None, None) or (None, None, None).
     - If raw_page is provided:
         * Must be convertable to positive integer.
         * Page must exist in valid_markers.
@@ -208,28 +266,44 @@ def validate_and_clean_provenance(
         * If raw_section is provided and matches a section-only marker (page is None),
           returns (None, matched_section).
         * Otherwise returns (None, None).
-    - If reliable attribution cannot be established, returns (None, None).
-    - Note: Model-reported provenance indicates source reference alignment, NOT factual correctness proof.
+    - If reliable attribution cannot be established, returns (None, None) or (None, None, None).
+    - Preserves source document metadata when markers contain 'Document: ...'.
     """
     if not valid_markers:
-        return None, None
+        return (None, None, None) if return_doc else (None, None)
 
     cleaned_sec = str(raw_section).strip() if raw_section is not None else ""
+    cleaned_doc = str(raw_doc).strip() if raw_doc is not None else ""
+
+    def _resolve_doc(matched_marker: Optional[Dict[str, Any]]) -> Optional[str]:
+        if cleaned_doc:
+            c_low = cleaned_doc.lower()
+            if matched_marker and matched_marker.get("document"):
+                m_doc = matched_marker["document"]
+                if c_low in m_doc.lower() or m_doc.lower() in c_low:
+                    return m_doc
+            # Look for any marker matching cleaned_doc
+            for m in valid_markers:
+                if m.get("document") and (c_low in m["document"].lower() or m["document"].lower() in c_low):
+                    return m["document"]
+        elif matched_marker and matched_marker.get("document"):
+            return matched_marker["document"]
+        return None
 
     # Case 1: raw_page is provided
     if raw_page is not None:
         try:
             page_int = int(raw_page)
         except (ValueError, TypeError):
-            return None, None
+            return (None, None, None) if return_doc else (None, None)
 
         if page_int < 1:
-            return None, None
+            return (None, None, None) if return_doc else (None, None)
 
         page_markers = [m for m in valid_markers if m.get("page") == page_int]
         if not page_markers:
             # Nonexistent page number
-            return None, None
+            return (None, None, None) if return_doc else (None, None)
 
         if cleaned_sec:
             # Section was explicitly provided: MUST match an actual section marker on this page
@@ -239,12 +313,18 @@ def validate_and_clean_provenance(
                 None,
             )
             if matched:
-                return page_int, matched["section"]
-            # Explicit section did NOT match -> MUST reject (never substitute with another section!)
-            return None, None
+                doc_res = _resolve_doc(matched)
+                return (page_int, matched["section"], doc_res) if return_doc else (page_int, matched["section"])
+            # If the only marker on this page is a generic placeholder like "General Overview", accept the page with verified marker
+            if len(page_markers) == 1 and page_markers[0]["section"].lower() in {"general", "general overview", "context", "document", "overview"}:
+                doc_res = _resolve_doc(page_markers[0])
+                return (page_int, page_markers[0]["section"], doc_res) if return_doc else (page_int, page_markers[0]["section"])
+            # Explicit section did NOT match -> MUST reject (never substitute with another distinct section!)
+            return (None, None, None) if return_doc else (None, None)
 
         # Section was omitted/None: retain verified page without inventing a section
-        return page_int, None
+        matched_doc = _resolve_doc(page_markers[0] if page_markers else None)
+        return (page_int, None, matched_doc) if return_doc else (page_int, None)
 
     # Case 2: raw_page is None (e.g. unpaged document with section-only markers)
     if cleaned_sec:
@@ -255,9 +335,10 @@ def validate_and_clean_provenance(
             None,
         )
         if matched:
-            return None, matched["section"]
+            doc_res = _resolve_doc(matched)
+            return (None, matched["section"], doc_res) if return_doc else (None, matched["section"])
 
-    return None, None
+    return (None, None, None) if return_doc else (None, None)
 
 
 class QuestionOption(BaseModel):
@@ -279,11 +360,14 @@ class GeneratedQuestion(BaseModel):
     is_saved_dataset: bool = False
     source_page: Optional[int] = None
     source_section: Optional[str] = None
+    source_document: Optional[str] = None
     # Internal grounding / verification metadata (see answer_verifier)
     source_passage_id: Optional[str] = None
     evidence: Optional[str] = None
     verification_status: Optional[str] = None
     verification_notes: List[str] = []
+    slot_index: Optional[int] = None
+    expected_type: Optional[str] = None
 
     @field_validator("question_type")
     def validate_type(cls, v):
@@ -313,6 +397,17 @@ class GeneratedQuestion(BaseModel):
             )
         return stripped
 
+    @model_validator(mode="after")
+    def normalize_question_fields(self) -> "GeneratedQuestion":
+        """Enforce canonical schema rules and prevent question-type field cross-contamination."""
+        if self.question_type in {"Short Answer", "True/False"}:
+            self.options = None
+        elif self.question_type == "MCQ":
+            if not self.options or not isinstance(self.options, dict):
+                # Ensure options is at least an empty dict or valid
+                pass
+        return self
+
 
 class GeneratedQuiz(BaseModel):
     title: str
@@ -329,14 +424,83 @@ class GeneratedQuiz(BaseModel):
     topic_coverage: Dict[str, Any] = {}
     missing_topics: List[str] = []
 
+    # Large assessment integrity and continuation fields
+    requested_count: Optional[int] = None
+    generated_count: Optional[int] = None
+    validated_count: Optional[int] = None
+    rejected_count: Optional[int] = None
+    duplicate_count: Optional[int] = None
+    final_question_count: Optional[int] = None
+    delivery_status: Optional[str] = "complete"
+    delivery_reason: Optional[str] = None
+    can_continue: Optional[bool] = False
+    remaining_count: Optional[int] = 0
+    config_snapshot: Optional[Dict[str, Any]] = None
+    detected_conflicts: List[Dict[str, Any]] = []
+    type_allocation: Dict[str, int] = {}
+    assessment_spec: Optional[Dict[str, Any]] = None
+    slot_allocations: Optional[List[Dict[str, Any]]] = None
+    missing_slots: Optional[List[Dict[str, Any]]] = None
+    source_documents: Optional[List[str]] = None
+    document_names: Optional[List[str]] = None
 
-def format_question_source_label(source_page: Any, source_section: Any) -> Optional[str]:
+
+def build_slot_allocations(
+    target_count: int,
+    type_counts: Optional[Dict[str, int]] = None,
+    allowed_types: Optional[List[str]] = None,
+    topic: str = "General",
+    difficulty: str = "Medium",
+) -> List[Dict[str, Any]]:
+    """
+    Builds the explicit, ordered slot specification for an assessment.
+    Ensures every question position has a deterministic expected type and constraints.
+    """
+    if not type_counts and allowed_types:
+        from assessment_config import CanonicalAssessmentConfig
+        type_counts = CanonicalAssessmentConfig.allocate_types(target_count, allowed_types)
+    elif not type_counts:
+        type_counts = {"MCQ": target_count}
+
+    slots: List[Dict[str, Any]] = []
+    slot_num = 1
+    for qtype, needed in type_counts.items():
+        for _ in range(needed):
+            if slot_num <= target_count:
+                slots.append({
+                    "slot": slot_num,
+                    "question_id": f"Q{slot_num}",
+                    "expected_type": qtype,
+                    "topic": topic,
+                    "difficulty": difficulty,
+                })
+                slot_num += 1
+    fallback_type = list(type_counts.keys())[0] if type_counts else "MCQ"
+    while slot_num <= target_count:
+        slots.append({
+            "slot": slot_num,
+            "question_id": f"Q{slot_num}",
+            "expected_type": fallback_type,
+            "topic": topic,
+            "difficulty": difficulty,
+        })
+        slot_num += 1
+    return slots
+
+
+def format_question_source_label(
+    source_page: Any,
+    source_section: Any,
+    source_document: Optional[str] = None,
+) -> Optional[str]:
     """
     Format honest question-level provenance tag for display.
-    - Verified page and section: 'Page 3 · Multi-Head Attention'
+    - Multi-doc: 'MongoDB.pdf • Page 3 • Multi-Head Attention'
+    - Single doc: 'Page 3 · Multi-Head Attention'
     - Section only: 'Section · Attention Mechanism'
     - No verified provenance: None (never displays Page None or fabricated labels)
     """
+    doc_prefix = f"{source_document} · " if source_document else ""
     has_page = source_page is not None
     raw_sec = source_section
     has_sec = bool(
@@ -346,11 +510,13 @@ def format_question_source_label(source_page: Any, source_section: Any) -> Optio
     )
 
     if has_page and has_sec:
-        return f"Page {source_page} · {str(raw_sec).strip()}"
+        return f"{doc_prefix}Page {source_page} · {str(raw_sec).strip()}"
     elif has_page:
-        return f"Page {source_page}"
+        return f"{doc_prefix}Page {source_page}"
     elif has_sec:
-        return f"Section · {str(raw_sec).strip()}"
+        return f"{doc_prefix}Section · {str(raw_sec).strip()}"
+    elif source_document:
+        return str(source_document)
     return None
 
 
@@ -452,11 +618,11 @@ def parse_user_prompt(prompt_text: str) -> Dict[str, Any]:
 
     # 2. Total Question Count
     count = 5
-    count_match = re.search(r"\b(\d{1,3})\s*(?:questions|items|queries|qs)\b", cleaned)
+    count_match = re.search(r"\b(\d{1,3})\s*(?:more|additional|extra|new)?\s*(?:questions|items|queries|qs)\b", cleaned)
     if count_match:
         count = int(count_match.group(1))
     else:
-        gen_match = re.search(r"(?:generate|create|make|give me)\s+(\d{1,3})\b", cleaned)
+        gen_match = re.search(r"(?:generate|create|make|give me|continue(?:\s+generating)?)\s+(\d{1,3})\b", cleaned)
         if gen_match:
             count = int(gen_match.group(1))
         else:
@@ -474,13 +640,13 @@ def parse_user_prompt(prompt_text: str) -> Dict[str, Any]:
     elif "mcq" in cleaned or "multiple choice" in cleaned or "multiple-choice" in cleaned:
         question_types.append("MCQ")
 
-    # Detect Short Answer
-    m_sa = re.search(r"(\d{1,3})\s*(?:short[\s-]*answer|short)", cleaned)
+    # Detect Short Answer (must not match bare 'short' in e.g. '5 short True/False questions')
+    m_sa = re.search(r"(\d{1,3})\s*(?:short[\s-]*(?:answer|response|question)[s]?|brief[\s-]*(?:answer|response|question)[s]?|free[\s-]*response(?:[\s-]*questions?)?|descriptive(?:[\s-]*questions?)?|subjective(?:[\s-]*questions?)?|written(?:[\s-]*(?:answer|response|question)[s]?)?|open[\s-]*ended(?:[\s-]*questions?)?|s[\s/]*a)", cleaned)
     if m_sa:
         type_counts["Short Answer"] = int(m_sa.group(1))
         if "Short Answer" not in question_types:
             question_types.append("Short Answer")
-    elif "short answer" in cleaned or "short-answer" in cleaned or "one word" in cleaned:
+    elif re.search(r"\b(?:short[\s-]*answer[s]?|short[\s-]*response[s]?|free[\s-]*response[s]?|one[\s-]*word)\b", cleaned):
         if "Short Answer" not in question_types:
             question_types.append("Short Answer")
 
@@ -566,12 +732,14 @@ class QuizGenerator:
             "2. DATASET IN-CONTEXT EXAMPLES: The examples below illustrate the required formatting, clarity, and depth ONLY. "
             "Do NOT copy example questions, answers, or explanations. Formulate brand new questions and correct answers based solely on the uploaded PDF.\n"
             "3. QUESTION-ANSWER COHERENCE: The correct_answer MUST specifically address the question asked. Never combine a question from the PDF with an answer from a different domain or example.\n"
-            "4. PROVENANCE ATTRIBUTION: The context contains passage markers like '=== [Source: Page X | Section: Y] ===' or '=== [Source: Section: Y] ==='. "
-            "For each question, specify the exact 'source_page' (integer or null if unpaged) and 'source_section' (string) matching the marker where the supporting evidence is located. "
+            "4. PROVENANCE ATTRIBUTION: The context contains passage markers like '=== [Source: Document: Z | Page X | Section: Y] ===' or '=== [Source: Page X | Section: Y] ===' or '=== [Source: Section: Y] ==='. "
+            "For each question, specify the exact 'source_document' (filename from the marker if present, or null), 'source_page' (integer or null if unpaged) and 'source_section' (string) matching the marker where the supporting evidence is located. "
             "If no page number is present in the marker, set source_page to null. If no marker is present or the attribution is uncertain, set both fields to null. Never invent or hallucinate page numbers.\n"
             "5. EVIDENCE: Each question must test one fact stated explicitly in the PDF excerpt. Copy the supporting sentence "
             "word for word into 'evidence'. Exactly one option may be correct; the other options must be clearly wrong according to the excerpt.\n"
-            "6. STRUCTURED JSON OUTPUT: You MUST return a single valid JSON object strictly matching this schema:\n"
+            "6. NO AUTHOR ATTRIBUTIONS: Never invent recommendations, opinions, preferences, decisions, or attributions to authors, lecturers, or instructors (e.g. 'Why did Dr. X recommend/choose/prefer...'). Questions must test objective technical concepts, facts, mechanisms, and definitions from the text, not author opinions.\n"
+            "7. NO FILE FORMAT / METADATA TRIVIA: Exclude questions about file extensions (.pdf, .docx, .txt), PDF viewing software, document upload mechanics, slide numbers, or document metadata unless the document itself is explicitly a course on those file formats.\n"
+            "8. STRUCTURED JSON OUTPUT: You MUST return a single valid JSON object strictly matching this schema:\n"
             "{\n"
             '  "title": "Quiz Title",\n'
             '  "topic": "Topic Name",\n'
@@ -586,6 +754,7 @@ class QuizGenerator:
             '      "explanation": "Clear educational explanation referencing the source context",\n'
             '      "topic": "Subtopic or chapter name",\n'
             '      "difficulty": "Easy" | "Medium" | "Hard",\n'
+            '      "source_document": "Document filename from marker or null",\n'
             '      "source_page": 1,\n'
             '      "source_section": "Exact section name from marker or null",\n'
             '      "evidence": "Exact sentence copied from the PDF excerpt that supports the correct answer"\n'
@@ -599,10 +768,11 @@ class QuizGenerator:
     def generate_quiz(
         self,
         pdf_text_or_dict: Any,
-        user_prompt: str,
+        user_prompt: Optional[str] = None,
         force_demo: bool = False,
         progress_callback: Optional[Any] = None,
         exclude_questions: Optional[List[str]] = None,
+        config: Optional[Any] = None,
     ) -> GeneratedQuiz:
         """
         Instrumented entry point: records per-stage timings (see perf_metrics)
@@ -626,6 +796,7 @@ class QuizGenerator:
                 force_demo=force_demo,
                 progress_callback=progress_callback,
                 exclude_questions=exclude_questions,
+                config=config,
             )
             perf_metrics.set_meta(delivered_count=len(quiz.questions))
             return quiz
@@ -633,10 +804,11 @@ class QuizGenerator:
     def _generate_quiz_impl(
         self,
         pdf_text_or_dict: Any,
-        user_prompt: str,
+        user_prompt: Optional[str] = None,
         force_demo: bool = False,
         progress_callback: Optional[Any] = None,
         exclude_questions: Optional[List[str]] = None,
+        config: Optional[Any] = None,
     ) -> GeneratedQuiz:
         """
         Main generation pipeline:
@@ -646,12 +818,58 @@ class QuizGenerator:
         4. In live mode, call LLM; in demo mode, retrieve topic-matched dataset items
         5. Validate structured schema with Pydantic
         """
-        parsed_params = parse_user_prompt(user_prompt)
-        target_topic = parsed_params["topic"]
-        target_types = parsed_params["question_types"]
-        type_counts = parsed_params.get("type_counts", {})
-        target_diff = parsed_params["difficulty"]
-        target_count = parsed_params["count"]
+        if config is not None:
+            target_topic = getattr(config, "interpreted_topic", None) or "General PDF Content"
+            target_types = list(config.selected_question_types)
+            type_counts = dict(config.type_allocation)
+            target_diff = config.difficulty
+            target_count = config.requested_count
+            effective_user_prompt = config.user_prompt or ""
+            pedagogical_emphasis = getattr(config, "interpreted_style", "conceptual")
+            detected_conflicts = list(getattr(config, "detected_conflicts", []))
+            config_snapshot = config.to_snapshot() if hasattr(config, "to_snapshot") else {}
+            parsed_params = {
+                "topic": target_topic,
+                "question_types": target_types,
+                "type_counts": type_counts,
+                "difficulty": target_diff,
+                "count": target_count,
+                "emphasis": pedagogical_emphasis,
+            }
+        else:
+            from prompt_interpreter import interpret_user_prompt
+            from assessment_config import CanonicalAssessmentConfig
+            parsed_params = parse_user_prompt(user_prompt or "")
+            target_topic = parsed_params["topic"]
+            target_types = parsed_params["question_types"]
+            type_counts = parsed_params.get("type_counts", {})
+            target_diff = parsed_params["difficulty"]
+            target_count = parsed_params["count"]
+            effective_user_prompt = user_prompt or ""
+            pedagogical_emphasis = parsed_params.get("emphasis", "conceptual")
+
+            # Enforce question count limit (1 <= target_count <= MAX_SUPPORTED_QUESTIONS)
+            if target_count < 1:
+                raise ValueError("INVALID_REQUEST: target_count must be at least 1.")
+            if target_count > MAX_SUPPORTED_QUESTIONS:
+                raise ValueError(
+                    f"REQUEST_TOO_LARGE: Requested {target_count} questions exceeds "
+                    f"maximum supported limit of {MAX_SUPPORTED_QUESTIONS}."
+                )
+
+            interp = interpret_user_prompt(user_prompt or "", current_count=target_count, current_difficulty=target_diff, current_types=target_types)
+            detected_conflicts = interp.get("conflicts", [])
+            canonical_obj = CanonicalAssessmentConfig(
+                document_id="legacy",
+                requested_count=target_count,
+                selected_question_types=target_types,
+                difficulty=target_diff,
+                user_prompt=effective_user_prompt,
+                interpreted_topic=target_topic,
+                interpreted_style=pedagogical_emphasis,
+                detected_conflicts=detected_conflicts,
+            )
+            config_snapshot = canonical_obj.to_snapshot()
         perf_metrics.set_meta(
             requested_count=target_count,
             requested_types=list(type_counts.keys()) or list(target_types),
@@ -758,6 +976,8 @@ class QuizGenerator:
                 type_counts=type_counts,
                 adapter_path=status["adapter_path"],
                 progress_callback=progress_callback,
+                user_prompt=user_prompt,
+                enable_shortfall_recovery=True,
             )
             if not parsed_json:
                 raise RuntimeError(f"Fine-Tuned Local Model quiz generation failed: {error_msg}")
@@ -765,63 +985,183 @@ class QuizGenerator:
                 partial_delivery_note = error_msg
         else:
             # Build prompt instructions for Cloud LLM
-            type_breakdown_str = ""
-            if type_counts:
-                breakdown_parts = [f"{cnt} {qtype}" for qtype, cnt in type_counts.items()]
-                type_breakdown_str = f"Specific type breakdown required: {', '.join(breakdown_parts)}."
-
             system_prompt = self.build_system_prompt(few_shot_examples)
-            user_message = (
-                f"USER INSTRUCTIONS:\n{user_prompt}\n\n"
-                f"PARSED REQUIREMENTS:\n"
-                f"- Total Questions: {target_count}\n"
-                f"- Topic Focus: {target_topic}\n"
-                f"- Difficulty Level: {target_diff}\n"
-                f"- Question Types: {', '.join(target_types)}\n"
-                f"{type_breakdown_str}\n"
-                f"- Pedagogical Emphasis: {parsed_params['emphasis']}\n\n"
-                f"AUTHORITATIVE PDF CONTENT:\n{pdf_context_text}\n\n"
-                f"Generate exactly {target_count} questions based strictly on the above PDF excerpt. Return valid JSON only."
-            )
-            if exclude_questions:
-                user_message += "\n\nDo not repeat or rephrase these previously asked questions:\n" + "\n".join(
-                    f"- {t}" for t in exclude_questions[:30]
+
+            if target_count <= 10:
+                type_breakdown_str = ""
+                if type_counts:
+                    breakdown_parts = [f"{cnt} {qtype}" for qtype, cnt in type_counts.items()]
+                    type_breakdown_str = f"Specific type breakdown required: {', '.join(breakdown_parts)}."
+
+                user_message = (
+                    f"USER INSTRUCTIONS:\n{user_prompt}\n\n"
+                    f"PARSED REQUIREMENTS:\n"
+                    f"- Total Questions: {target_count}\n"
+                    f"- Topic Focus: {target_topic}\n"
+                    f"- Difficulty Level: {target_diff}\n"
+                    f"- Question Types: {', '.join(target_types)}\n"
+                    f"{type_breakdown_str}\n"
+                    f"- Pedagogical Emphasis: {parsed_params['emphasis']}\n\n"
+                    f"AUTHORITATIVE PDF CONTENT:\n{pdf_context_text}\n\n"
+                    f"Generate exactly {target_count} questions based strictly on the above PDF excerpt. Return valid JSON only."
                 )
+                if exclude_questions:
+                    user_message += "\n\nDo not repeat or rephrase these previously asked questions:\n" + "\n".join(
+                        f"- {t}" for t in exclude_questions[:30]
+                    )
+
+                if progress_callback:
+                    from local_model_service import _safe_progress_callback
+                    _safe_progress_callback(
+                        progress_callback,
+                        1,
+                        1,
+                        f"Requesting {target_count} questions from {self.llm_service.provider.upper()} ({self.llm_service.model})...",
+                        stage="generating",
+                        provider=self.llm_service.provider,
+                        total_questions=target_count,
+                    )
+
+                calculated_tokens = min(2800, max(1200, target_count * 180))
+                parsed_json, error_msg = self.llm_service.generate_json(
+                    system_prompt=system_prompt,
+                    user_prompt=user_message,
+                    temperature=0.25,
+                    max_tokens=calculated_tokens
+                )
+                if isinstance(parsed_json, list):
+                    parsed_json = {"questions": parsed_json}
+                elif isinstance(parsed_json, dict) and "questions" not in parsed_json:
+                    for key in ["quiz", "items", "assessment", "mcqs", "data"]:
+                        if isinstance(parsed_json.get(key), list):
+                            parsed_json["questions"] = parsed_json[key]
+                            break
+                    if "questions" not in parsed_json:
+                        for v in parsed_json.values():
+                            if isinstance(v, list) and v and isinstance(v[0], dict) and "question" in v[0]:
+                                parsed_json["questions"] = v
+                                break
+            else:
+                # Section-Aware Batched Cloud Generation for question counts >10
+                from section_planner import build_section_clusters, plan_section_batches
+                from local_model_service import _safe_progress_callback
+                from pdf_processor import segment_document_into_passages
+
+                # Segment document into coherent passages across all pages
+                doc_passages = segment_document_into_passages(
+                    doc_to_process.get("page_texts"),
+                    has_page_numbers=doc_to_process.get("has_page_numbers"),
+                )
+                clusters = build_section_clusters(doc_passages, target_topic=target_topic)
+                if not clusters:
+                    clusters = [{
+                        "cluster_index": 1,
+                        "passages": doc_passages,
+                        "char_count": len(pdf_context_text),
+                        "pages": [],
+                        "sections": [target_topic],
+                        "capacity": max(1, len(pdf_context_text) // 350),
+                        "context_text": pdf_context_text,
+                    }]
+
+                batches, summary_meta = plan_section_batches(
+                    clusters=clusters,
+                    target_count=target_count,
+                    type_counts=type_counts,
+                    target_types=target_types,
+                    max_batch_size=15,
+                )
+
+                accumulated_questions: List[Dict[str, Any]] = []
+                batch_errors: List[str] = []
+                all_cluster_contexts: List[str] = [b["context_text"] for b in batches]
+                all_cluster_sections: List[str] = []
+                for b in batches:
+                    all_cluster_sections.extend(b.get("sections", []))
+                if all_cluster_sections:
+                    selected_sections = list(dict.fromkeys(all_cluster_sections))
+
+                for b_idx, b_info in enumerate(batches, 1):
+                    b_count = b_info["count"]
+                    b_type_counts = b_info["type_counts"]
+                    b_types = b_info["target_types"]
+                    b_context = b_info.get("context_text") or pdf_context_text
+
+                    if progress_callback:
+                        _safe_progress_callback(
+                            progress_callback,
+                            len(accumulated_questions),
+                            target_count,
+                            f"Generating batch {b_idx}/{len(batches)} ({b_count} questions) across sections: {', '.join(b_info.get('sections', [])[:2])}...",
+                            stage="generating",
+                            provider=self.llm_service.provider,
+                            total_questions=target_count,
+                        )
+
+                    b_breakdown_str = ""
+                    if b_type_counts:
+                        b_breakdown_parts = [f"{cnt} {qtype}" for qtype, cnt in b_type_counts.items()]
+                        b_breakdown_str = f"Specific type breakdown required: {', '.join(b_breakdown_parts)}."
+
+                    b_user_message = (
+                        f"USER INSTRUCTIONS:\n{user_prompt}\n\n"
+                        f"PARSED REQUIREMENTS:\n"
+                        f"- Total Questions: {b_count}\n"
+                        f"- Topic Focus: {target_topic}\n"
+                        f"- Difficulty Level: {target_diff}\n"
+                        f"- Question Types: {', '.join(b_types)}\n"
+                        f"{b_breakdown_str}\n"
+                        f"- Pedagogical Emphasis: {parsed_params['emphasis']}\n\n"
+                        f"AUTHORITATIVE PDF CONTENT:\n{b_context}\n\n"
+                        f"Generate exactly {b_count} questions based strictly on the above PDF excerpt. Return valid JSON only."
+                    )
+
+                    all_excludes = list(exclude_questions or [])
+                    for q_item in accumulated_questions:
+                        if isinstance(q_item, dict) and q_item.get("question"):
+                            all_excludes.append(q_item["question"])
+
+                    if all_excludes:
+                        b_user_message += "\n\nDo not repeat or rephrase these previously asked questions:\n" + "\n".join(
+                            f"- {t}" for t in all_excludes[-40:]
+                        )
+
+                    b_tokens = min(2800, max(1200, b_count * 180))
+                    b_json, b_err = self.llm_service.generate_json(
+                        system_prompt=system_prompt,
+                        user_prompt=b_user_message,
+                        temperature=0.25,
+                        max_tokens=b_tokens
+                    )
+
+                    if b_json and isinstance(b_json.get("questions"), list):
+                        accumulated_questions.extend(b_json["questions"])
+                    elif b_err:
+                        batch_errors.append(f"Batch {b_idx}: {b_err}")
+
+                    # Dynamic cooling pause between batches to respect Groq TPM rate limits
+                    if b_idx < len(batches):
+                        time.sleep(2.0)
+
+                parsed_json = {"questions": accumulated_questions}
+                error_msg = "; ".join(batch_errors) if batch_errors and not accumulated_questions else None
+                if batch_errors and accumulated_questions:
+                    partial_delivery_note = f"Generated {len(accumulated_questions)} of {target_count} questions due to provider rate limit/errors: {'; '.join(batch_errors)}"
 
             if progress_callback:
                 from local_model_service import _safe_progress_callback
                 _safe_progress_callback(
                     progress_callback,
-                    1,
-                    1,
-                    f"Requesting {target_count} questions from {self.llm_service.provider.upper()} ({self.llm_service.model})...",
-                    stage="generating",
-                    provider=self.llm_service.provider,
-                    total_questions=target_count,
-                )
-
-            calculated_tokens = max(3500, target_count * 350)
-            parsed_json, error_msg = self.llm_service.generate_json(
-                system_prompt=system_prompt,
-                user_prompt=user_message,
-                temperature=0.25,
-                max_tokens=calculated_tokens
-            )
-
-            if progress_callback:
-                from local_model_service import _safe_progress_callback
-                _safe_progress_callback(
-                    progress_callback,
-                    1,
-                    1,
+                    target_count,
+                    target_count,
                     "Validating structured response against schema and source context...",
                     stage="validating",
                     provider=self.llm_service.provider,
                     total_questions=target_count,
                 )
 
-            if error_msg or not parsed_json:
-                raise RuntimeError(f"Live LLM quiz generation failed: {error_msg}")
+            if error_msg or not parsed_json or not parsed_json.get("questions"):
+                raise RuntimeError(f"Live LLM quiz generation failed: {error_msg or 'No questions generated'}")
 
         # Validate with Pydantic and enforce schema
         post_validation_t0 = time.perf_counter()
@@ -830,17 +1170,21 @@ class QuizGenerator:
             perf_metrics.set_meta(raw_questions_returned=len(questions_data))
             raw_validated: List[GeneratedQuestion] = []
             skipped_invalid: List[str] = []
-            valid_markers = extract_valid_source_markers(pdf_context_text)
+
+            # If section planner created all_cluster_contexts, combine them so markers & verification check all passages
+            all_contexts_combined = "\n\n".join(all_cluster_contexts) if ('all_cluster_contexts' in locals() and all_cluster_contexts) else pdf_context_text
+            valid_markers = extract_valid_source_markers(all_contexts_combined)
 
             raw_validated.extend(self._validate_question_dicts(
-                questions_data, target_topic, target_diff, pdf_context_text, valid_markers, skipped_invalid
+                questions_data, target_topic, target_diff, all_contexts_combined, valid_markers, skipped_invalid,
+                allowed_types=target_types,
             ))
 
             # ── Verification stage (dedup + source checks + optional batched model check) ──
             verify_stats: Dict[str, Any] = {}
             with perf_metrics.stage("verification"):
                 raw_validated = self._verify_questions(
-                    raw_validated, pdf_context_text, [], verify_stats, exclude_texts=exclude_questions
+                    raw_validated, all_contexts_combined, [], verify_stats, exclude_texts=exclude_questions
                 )
 
                 # Cloud path: one bounded top-up call to replace rejected/duplicate questions
@@ -853,21 +1197,22 @@ class QuizGenerator:
                     topup_json, topup_err = self.llm_service.generate_json(
                         system_prompt=self.build_system_prompt(few_shot_examples),
                         user_prompt=(
-                            f"AUTHORITATIVE PDF CONTENT:\n{pdf_context_text}\n\n"
+                            f"AUTHORITATIVE PDF CONTENT:\n{all_contexts_combined[:12000]}\n\n"
                             f"Generate exactly {shortfall} NEW {target_diff} questions on {target_topic} "
                             f"({', '.join(target_types)}), each testing a fact stated explicitly in the PDF content. "
                             f"Do not repeat or rephrase these existing questions:\n{avoid}\n\nReturn valid JSON only."
                         ),
                         temperature=0.25,
-                        max_tokens=max(1500, shortfall * 400),
+                        max_tokens=min(950, max(500, shortfall * 150)),
                     )
                     if not topup_err and isinstance(topup_json, dict):
                         extra = self._validate_question_dicts(
                             topup_json.get("questions", []), target_topic, target_diff,
-                            pdf_context_text, valid_markers, skipped_invalid, start_index=len(raw_validated) + 1,
+                            all_contexts_combined, valid_markers, skipped_invalid, start_index=len(raw_validated) + 1,
+                            allowed_types=target_types,
                         )
                         added = self._verify_questions(
-                            extra, pdf_context_text, raw_validated, verify_stats, exclude_texts=exclude_questions
+                            extra, all_contexts_combined, raw_validated, verify_stats, exclude_texts=exclude_questions
                         )
                         verify_stats["top_up_accepted"] = len(added)
                         raw_validated.extend(added)
@@ -892,7 +1237,8 @@ class QuizGenerator:
                 target_count=target_count,
                 type_counts=type_counts,
                 target_topic=target_topic,
-                target_diff=target_diff
+                target_diff=target_diff,
+                allowed_types=target_types,
             )
             perf_metrics.add_time("post_validation", time.perf_counter() - post_validation_t0)
             perf_metrics.set_meta(post_validation_rejected=max(0, len(questions_data) - len(raw_validated)))
@@ -901,7 +1247,7 @@ class QuizGenerator:
             validation_notes = [
                 f"Requested: {target_count} questions ({target_diff} difficulty)",
                 f"Delivered: {len(validated_questions)} validated questions",
-                f"Document grounding: Anchored in {len(pdf_context_text)} characters of extracted text."
+                f"Document grounding: Anchored in {len(all_contexts_combined)} characters of extracted text."
             ]
             if partial_delivery_note:
                 validation_notes.append(f"Batch Delivery Notice: {partial_delivery_note}")
@@ -944,6 +1290,69 @@ class QuizGenerator:
                 source_grounding = "Authoritative uploaded PDF document"
                 gen_note = f"✨ Live AI Generated: Formulated by {provider_name} ({model_name}) using {len(example_ids)} dataset exemplars for in-context style guidance."
 
+            # Calculate slot allocations and missing slots
+            slot_allocs = build_slot_allocations(
+                target_count=target_count,
+                type_counts=type_counts,
+                allowed_types=target_types,
+                topic=target_topic,
+                difficulty=target_diff,
+            )
+
+            # Match validated questions to expected slots
+            for idx, vq in enumerate(validated_questions, 1):
+                vq.slot_index = idx
+                if idx <= len(slot_allocs):
+                    vq.expected_type = slot_allocs[idx - 1]["expected_type"]
+                else:
+                    vq.expected_type = vq.question_type
+
+            missing_slots: List[Dict[str, Any]] = []
+            final_count = len(validated_questions)
+            is_partial = final_count < target_count
+            remaining = max(0, target_count - final_count)
+
+            if is_partial:
+                delivered_by_type: Dict[str, int] = {}
+                for vq in validated_questions:
+                    delivered_by_type[vq.question_type] = delivered_by_type.get(vq.question_type, 0) + 1
+                for s_info in slot_allocs:
+                    s_type = s_info["expected_type"]
+                    if delivered_by_type.get(s_type, 0) > 0:
+                        delivered_by_type[s_type] -= 1
+                    else:
+                        missing_slots.append(s_info)
+
+            deliv_status = "partial" if is_partial else "complete"
+
+            deliv_reason = None
+            if is_partial:
+                if missing_slots:
+                    m_breakdown = ", ".join(f"{m['expected_type']} (Slot {m['slot']})" for m in missing_slots[:3])
+                    deliv_reason = f"Delivered {final_count} of {target_count} questions. Missing {len(missing_slots)} question(s): {m_breakdown}."
+                elif partial_delivery_note:
+                    deliv_reason = partial_delivery_note
+                elif verify_stats.get("duplicates_removed") or verify_stats.get("rejected"):
+                    removed = verify_stats.get("duplicates_removed", 0) + len(verify_stats.get("rejected", []))
+                    deliv_reason = f"Delivered {final_count} verified questions. {removed} candidate questions were filtered out to avoid duplication or ungrounded claims."
+                else:
+                    deliv_reason = f"Delivered {final_count} grounded questions based on available document section capacity."
+
+            assessment_spec = {
+                "original_prompt": effective_user_prompt,
+                "requested_count": target_count,
+                "type_allocation": type_counts,
+                "selected_question_types": target_types,
+                "difficulty": target_diff,
+                "topic": target_topic,
+                "selected_sections": selected_sections,
+                "provider": provider_name,
+                "model": model_name,
+                "document_id": getattr(config, "document_id", None) if config else None,
+                "pedagogical_emphasis": pedagogical_emphasis,
+                "slot_allocations": slot_allocs,
+            }
+
             assembled_quiz = GeneratedQuiz(
                 title=str(parsed_json.get("title", f"Quiz on {target_topic}")),
                 topic=str(parsed_json.get("topic", target_topic)),
@@ -958,6 +1367,22 @@ class QuizGenerator:
                 selected_sections=selected_sections,
                 topic_coverage=topic_coverage,
                 missing_topics=missing_topics,
+                requested_count=target_count,
+                generated_count=len(questions_data),
+                validated_count=len(raw_validated),
+                rejected_count=len(verify_stats.get("rejected", [])) + len(skipped_invalid),
+                duplicate_count=verify_stats.get("duplicates_removed", 0),
+                final_question_count=final_count,
+                delivery_status=deliv_status,
+                delivery_reason=deliv_reason,
+                can_continue=is_partial,
+                remaining_count=remaining,
+                config_snapshot=config_snapshot,
+                detected_conflicts=detected_conflicts,
+                type_allocation=type_counts,
+                assessment_spec=assessment_spec,
+                slot_allocations=slot_allocs,
+                missing_slots=missing_slots,
             )
             perf_metrics.add_time("result_assembly", time.perf_counter() - assembly_t0)
             return assembled_quiz
@@ -1056,12 +1481,27 @@ class QuizGenerator:
         valid_markers: List[Dict[str, Any]],
         skipped_invalid: List[str],
         start_index: int = 1,
+        allowed_types: Optional[List[str]] = None,
     ) -> List[GeneratedQuestion]:
         """Structural / alignment / provenance validation of raw question dicts (local or cloud)."""
         validated: List[GeneratedQuestion] = []
         for i, q in enumerate(questions_data, start_index):
-            qid = q.get("question_id") or f"Q{i}"
-            qtype = q.get("question_type", "MCQ")
+            qid = q.get("question_id") or q.get("id") or f"Q{i}"
+            raw_type = q.get("question_type") or q.get("questionType") or q.get("type") or "MCQ"
+            raw_lower = str(raw_type).lower().replace("_", " ").replace("-", " ")
+            if "true" in raw_lower or "tf" in raw_lower:
+                qtype = "True/False"
+            elif "short" in raw_lower or "sa" in raw_lower:
+                qtype = "Short Answer"
+            else:
+                qtype = "MCQ"
+            q["question_type"] = qtype
+
+            if allowed_types and qtype not in allowed_types:
+                skipped_invalid.append(
+                    f"{qid}: Question type '{qtype}' is not allowed by configuration (permitted: {', '.join(allowed_types)}) — rejected"
+                )
+                continue
 
             opts = q.get("options")
             if qtype == "MCQ":
@@ -1076,7 +1516,15 @@ class QuizGenerator:
             else:
                 opts = None
 
-            ans = str(q.get("correct_answer", "")).strip()
+            ans = str(
+                q.get("correct_answer")
+                or q.get("correctAnswer")
+                or q.get("answer")
+                or q.get("correct_option")
+                or q.get("correctOption")
+                or q.get("answer_key")
+                or ""
+            ).strip()
             if qtype == "MCQ" and opts:
                 # Clean common letter prefixes like "Option A", "A)", "A."
                 cleaned_prefix = re.sub(r"^(?:option\s+)?([A-Da-d])[\)\.:\s].*$", r"\1", ans).strip()
@@ -1085,7 +1533,7 @@ class QuizGenerator:
                 else:
                     # If answer is text matching an option, convert to letter
                     for letter, text in opts.items():
-                        if ans.lower() == text.lower() or ans.lower() == f"({letter.lower()})":
+                        if ans.lower() == text.lower() or ans.lower() == f"({letter.lower()})" or (len(ans) > 3 and ans.lower() in text.lower()):
                             ans = letter
                             break
                 if ans.upper() in ["A", "B", "C", "D"]:
@@ -1114,7 +1562,10 @@ class QuizGenerator:
                 # Validate and sanitize model-reported provenance against context markers
                 raw_p = q.get("source_page")
                 raw_s = q.get("source_section")
-                clean_p, clean_s = validate_and_clean_provenance(raw_p, raw_s, valid_markers)
+                raw_doc = q.get("source_document")
+                clean_p, clean_s, clean_doc = validate_and_clean_provenance(
+                    raw_p, raw_s, valid_markers, raw_doc=raw_doc, return_doc=True
+                )
 
                 if raw_p is not None and clean_p is None:
                     skipped_invalid.append(
@@ -1137,6 +1588,7 @@ class QuizGenerator:
                     is_saved_dataset=False,
                     source_page=clean_p,
                     source_section=clean_s,
+                    source_document=clean_doc,
                     source_passage_id=q.get("source_passage_id"),
                     evidence=(str(q["evidence"]).strip() or None) if q.get("evidence") else None,
                     verification_status=q.get("verification_status"),
@@ -1153,7 +1605,8 @@ class QuizGenerator:
         target_count: int,
         type_counts: Dict[str, int],
         target_topic: str,
-        target_diff: str
+        target_diff: str,
+        allowed_types: Optional[List[str]] = None,
     ) -> List[GeneratedQuestion]:
         """
         Enforces exact question count and question type distribution.
@@ -1162,10 +1615,12 @@ class QuizGenerator:
         if not questions:
             return []
 
-        # If specific type breakdown requested, group and select
+        # Strictly retain ONLY questions matching allowed types
+        eligible = [q for q in questions if not allowed_types or q.question_type in allowed_types]
+
         if type_counts:
             by_type: Dict[str, List[GeneratedQuestion]] = {}
-            for q in questions:
+            for q in eligible:
                 by_type.setdefault(q.question_type, []).append(q)
 
             selected = []
@@ -1173,20 +1628,15 @@ class QuizGenerator:
                 available = by_type.get(qtype, [])
                 selected.extend(available[:needed])
 
-            # Fill remaining slots up to target_count if needed
-            selected_ids = {id(q) for q in selected}
-            for q in questions:
-                if id(q) not in selected_ids and len(selected) < target_count:
-                    selected.append(q)
-                    selected_ids.add(id(q))
-
             final_list = selected[:target_count]
         else:
-            final_list = questions[:target_count]
+            final_list = eligible[:target_count]
 
-        # Renumber question IDs sequentially (Q1, Q2, ...)
+        # Renumber question IDs sequentially (Q1, Q2, ...) and stamp slot identities
         for idx, q in enumerate(final_list, 1):
             q.question_id = f"Q{idx}"
+            q.slot_index = idx
+            q.expected_type = q.question_type
 
         return final_list
 
@@ -1309,6 +1759,34 @@ class QuizGenerator:
                 )
             )
 
+        # Build slot allocations and stamp slot identities for demo quiz
+        demo_slot_allocs = build_slot_allocations(
+            target_count=count,
+            type_counts=type_counts,
+            allowed_types=types,
+            topic=topic,
+            difficulty=difficulty,
+        )
+        for idx, dq in enumerate(demo_questions):
+            dq.slot_index = idx + 1
+            if idx < len(demo_slot_allocs):
+                dq.expected_type = demo_slot_allocs[idx]["expected_type"]
+            else:
+                dq.expected_type = dq.question_type
+
+        demo_missing = demo_slot_allocs[len(demo_questions):] if len(demo_questions) < count else []
+        demo_spec = {
+            "original_prompt": parsed_params.get("raw_prompt", ""),
+            "requested_count": count,
+            "type_allocation": type_counts or {t: 0 for t in types},
+            "selected_question_types": types,
+            "difficulty": difficulty,
+            "topic": topic,
+            "provider": "DEMO",
+            "model": "offline_dataset",
+            "slot_allocations": demo_slot_allocs,
+        }
+
         validation_notes = [
             f"Requested: {count} questions ({difficulty} difficulty)",
             f"Delivered: {len(demo_questions)} verified questions from genquiz_dataset.csv",
@@ -1327,5 +1805,18 @@ class QuizGenerator:
             is_demo_mode=True,
             generation_note=demo_note,
             topic_warning=topic_warning,
-            validation_notes=validation_notes
+            validation_notes=validation_notes,
+            requested_count=count,
+            generated_count=len(demo_questions),
+            validated_count=len(demo_questions),
+            rejected_count=0,
+            duplicate_count=0,
+            final_question_count=len(demo_questions),
+            delivery_status="complete" if len(demo_questions) >= count else "partial",
+            can_continue=False,
+            remaining_count=max(0, count - len(demo_questions)),
+            assessment_spec=demo_spec,
+            slot_allocations=demo_slot_allocs,
+            missing_slots=demo_missing,
+            type_allocation=type_counts or {},
         )

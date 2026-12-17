@@ -25,6 +25,7 @@ import perf_metrics
 
 # Candidate paths for the exported LoRA adapter
 CANDIDATE_ADAPTER_PATHS = [
+    os.path.join("models", "genquiz_lora_v2"),
     "fine_tuned_adapter",
     os.path.join("models", "genquiz_lora_adapter"),
     "genquiz_lora_adapter",
@@ -35,7 +36,7 @@ LOCAL_MAX_INPUT_TOKENS = 2048
 LOCAL_MAX_NEW_TOKENS = 512
 LOCAL_MAX_QUESTIONS = 8  # Safe per-batch generation limit
 PARALLEL_MICRO_BATCH_SIZE = 4  # Parallel question generation batch size on GPU
-MAX_SUPPORTED_QUESTIONS = 50  # Maximum overall quiz size
+MAX_SUPPORTED_QUESTIONS = int(os.getenv("MAX_SUPPORTED_QUESTIONS", "100"))  # Maximum overall quiz size
 MAX_QUIZ_QUESTIONS = MAX_SUPPORTED_QUESTIONS
 LOCAL_MAX_RETRIES = 2
 DEFAULT_MIN_SUCCESS_RATIO = 0.5  # Accept partial delivery if at least 50% of questions succeed
@@ -133,6 +134,27 @@ _MIN_QUESTION_LEN = 10   # "What is X?" is 10 chars
 _MIN_OPTION_LEN   = 3    # single letter is already too short
 _MIN_ANSWER_LEN   = 1
 
+# ---------------------------------------------------------------------------
+# Strict Grounding & Relevance Rejection Filters
+# ---------------------------------------------------------------------------
+UNSUPPORTED_AUTHOR_REGEX = re.compile(
+    r"\b(?:dr|prof|professor|doctor|author|lecturer|instructor|speaker)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+"
+    r"(?:recommend|recommended|recommends|choose|chose|chooses|advocate|advocated|advocates|state|stated|states|"
+    r"prefer|preferred|prefers|suggest|suggested|suggests|select|selected|selects|argue|argued|argues|"
+    r"believe|believed|believes|advise|advised|advises|guideline|opinion|advice|choice)\b|"
+    r"\b(?:why\s+did|why\s+does|what\s+does|which\s+does|how\s+does|did|according\s+to|what\s+reasons?\s+did)\s+"
+    r"(?:dr|prof|professor|doctor|author|lecturer|instructor|speaker)\.?(?:\s+|$)|"
+    r"\bwhy\s+(?:dr|prof|professor|doctor|author|lecturer|instructor)\.?\s+[A-Z][a-z]+",
+    re.IGNORECASE,
+)
+
+IRRELEVANT_FILE_FORMAT_REGEX = re.compile(
+    r"(?:^|[\s\"'\(])(?:\.pdf|\.docx|\.txt|\.pptx|\.xlsx|\.csv)\b|"
+    r"\b(?:file\s+extension|file\s+format|use\s+the\s+['\"]?\.?\w{3,4}['\"]?\s+extension)\b|"
+    r"\b(?:upload\s+(?:mechanics|pdf|document)|adobe\s+acrobat|pdf\s+(?:reader|viewer|software|metadata|structure|file[s]?)|(?:open|view|read)\s+pdf(?:\s+file[s]?)?)\b",
+    re.IGNORECASE,
+)
+
 # Global fallback cache for CLI and unit tests
 _GLOBAL_MODEL_CACHE: Dict[str, Any] = {}
 
@@ -193,6 +215,7 @@ def _question_prompt(
     bloom_level: str,
     correction: Optional[str] = None,
     avoid_questions: Optional[List[str]] = None,
+    pedagogical_instructions: Optional[str] = None,
 ) -> Tuple[str, str]:
     """
     Build the system and user prompts for one grounded question.
@@ -264,14 +287,28 @@ def _question_prompt(
             f"and do not rephrase them:\n{listed}"
         )
 
+    instruction_block = ""
+    if pedagogical_instructions and str(pedagogical_instructions).strip():
+        instruction_block = (
+            "\n\nPEDAGOGICAL INSTRUCTIONS / EMPHASIS:\n"
+            f"{str(pedagogical_instructions).strip()}\n"
+            "Adhere strictly to these user instructions while generating the question."
+        )
+
     user_prompt = (
         f"SOURCE CONTEXT:\n{context.strip()}\n\n"
         f"TASK:\n"
         f"Write one {difficulty}-level {qtype} question strictly grounded in the source context above.\n"
         f"Bloom's Taxonomy level: {bloom_level}\n\n"
+        "STRICT GROUNDING RULES:\n"
+        "- Test an actual technical concept, fact, command, definition, or explanation from the context.\n"
+        "- NEVER invent author recommendations, opinions, choices, or attributions (e.g. never ask 'Why does Dr./Prof. X recommend...').\n"
+        "- NEVER ask questions about file extensions (.pdf, .docx, .txt), PDF viewers, or document upload mechanics unless explicitly taught in the text.\n"
+        "- The correct answer must be directly supported by the context.\n\n"
         f"{options_instruction}\n\n"
         f"{schema_example}"
         f"{avoid_block}"
+        f"{instruction_block}"
     )
 
     if correction:
@@ -369,6 +406,26 @@ def _validate_local_question(
             f"Minimum {_MIN_QUESTION_LEN} characters required."
         )
 
+    # ── Unsupported author attribution & irrelevant file format checks ───────
+    if UNSUPPORTED_AUTHOR_REGEX.search(q_text):
+        raise ValueError(
+            f"Unsupported author attribution in question: '{q_text}'. "
+            "Questions must test technical concepts and facts from the text, not author opinions or recommendations."
+        )
+
+    if IRRELEVANT_FILE_FORMAT_REGEX.search(q_text):
+        ctx_has_format = False
+        if context:
+            c_low = context.lower()
+            ctx_has_format = any(t in c_low for t in [".pdf", ".docx", ".txt", "file extension", "adobe acrobat", "file format"])
+        if not ctx_has_format:
+            raise ValueError(
+                f"Irrelevant file format or metadata question: '{q_text}'. "
+                "Questions about file extensions or PDF mechanics are not present in source context."
+            )
+
+
+
     # ── explanation quality ──────────────────────────────────────────────────
     explanation = str(question["explanation"]).strip()
     if _is_placeholder(explanation):
@@ -391,6 +448,19 @@ def _validate_local_question(
                     f"MCQ option {letter} is a generic placeholder ('{opt_text}'). "
                     "All four options must be distinct, specific answer choices from the source context."
                 )
+            if UNSUPPORTED_AUTHOR_REGEX.search(opt_text):
+                raise ValueError(
+                    f"MCQ option {letter} contains unsupported author attribution: '{opt_text}'."
+                )
+            if IRRELEVANT_FILE_FORMAT_REGEX.search(opt_text):
+                ctx_has_format = False
+                if context:
+                    c_low = context.lower()
+                    ctx_has_format = any(t in c_low for t in [".pdf", ".docx", ".txt", "file extension", "adobe acrobat", "file format"])
+                if not ctx_has_format:
+                    raise ValueError(
+                        f"MCQ option {letter} contains irrelevant file format or software trivia: '{opt_text}'."
+                    )
         # Require distinct options (case-insensitive)
         texts = [str(options[k]).strip().lower() for k in ("A", "B", "C", "D")]
         if len(set(texts)) < 4:
@@ -409,6 +479,14 @@ def _validate_local_question(
 
     # ── True/False validation ────────────────────────────────────────────────
     if expected_type == "True/False":
+        if re.search(r"_{2,}", q_text):
+            raise ValueError(
+                f"True/False question stem must be a declarative statement, but contains fill-in-the-blank syntax: '{q_text}'."
+            )
+        if re.search(r"\b(?:option\s+)?[A-D][\)\.:]\s+", q_text, re.IGNORECASE):
+            raise ValueError("True/False question stem contains multiple-choice option markers.")
+        if q_text.strip().endswith("?") and q_text.lower().startswith(("what ", "which ", "how ", "why ", "where ", "when ", "who ")):
+            raise ValueError(f"True/False question stem cannot be an open interrogative question: '{q_text}'.")
         answer = str(question["correct_answer"]).strip().lower()
         if answer not in {"true", "false"}:
             raise ValueError(
@@ -418,6 +496,12 @@ def _validate_local_question(
 
     # ── Short Answer validation ──────────────────────────────────────────────
     if expected_type == "Short Answer":
+        if re.search(
+            r"\b(?:summarize\s+(?:the\s+)?(?:main\s+point|first\s+page)|overview\s+of\s+(?:the\s+)?pdf|read\s+(?:the\s+)?document)\b",
+            q_text,
+            re.IGNORECASE,
+        ):
+            raise ValueError(f"Short answer question is a generic meta-instruction: '{q_text}'.")
         sa_ans = str(question["correct_answer"]).strip()
         if _is_placeholder(sa_ans) or len(sa_ans) < _MIN_ANSWER_LEN:
             raise ValueError(
@@ -477,6 +561,9 @@ def _failure_label(err: Optional[str]) -> str:
         first_reason = msg.split(":", 1)[1].split(",")[0].strip()
         return f"verification_{first_reason}" if first_reason else "verification"
     for needle, label in (
+        ("unsupported author attribution", "unsupported_author_attribution"),
+        ("irrelevant file format", "irrelevant_file_format"),
+        ("ungrounded question stem", "ungrounded_question"),
         ("duplicate", "duplicate"),
         ("question_type must be", "wrong_question_type"),
         ("missing required field", "missing_field"),
@@ -817,7 +904,7 @@ def load_cached_peft_model(
 # ---------------------------------------------------------------------------
 
 def clean_local_json_text(text: str) -> str:
-    """Strip markdown code fences and isolate the first complete JSON object."""
+    """Strip markdown code fences, repair common token syntax slips, and isolate the first complete JSON object."""
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", cleaned)
@@ -827,6 +914,11 @@ def clean_local_json_text(text: str) -> str:
     last_brace  = cleaned.rfind("}")
     if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
         cleaned = cleaned[first_brace : last_brace + 1]
+
+    # Repair common autoregressive JSON token slips (e.g. repeated quotes/commas, trailing commas)
+    cleaned = re.sub(r'",\s*",\s*"', '", "', cleaned)
+    cleaned = re.sub(r',\s*}', '}', cleaned)
+    cleaned = re.sub(r',\s*\]', ']', cleaned)
 
     return cleaned.strip()
 
@@ -847,6 +939,7 @@ def generate_single_question_local(
     max_new_tokens: Optional[int] = None,
     correction: Optional[str] = None,
     avoid_questions: Optional[List[str]] = None,
+    pedagogical_instructions: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     Generate one structured, grounded question using the fine-tuned model.
@@ -859,6 +952,7 @@ def generate_single_question_local(
         system_prompt, user_prompt = _question_prompt(
             context, topic, qtype, difficulty, bloom_level, correction=correction,
             avoid_questions=avoid_questions,
+            pedagogical_instructions=pedagogical_instructions,
         )
 
         messages = [
@@ -976,6 +1070,7 @@ def generate_questions_local_parallel(
                 bloom_level=spec["bloom_level"],
                 correction=spec.get("correction"),
                 avoid_questions=spec.get("avoid_questions"),
+                pedagogical_instructions=spec.get("pedagogical_instructions"),
             )
             formatted = tokenizer.apply_chat_template(
                 [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
@@ -1298,17 +1393,35 @@ def parse_context_passages(pdf_context: str) -> List[Dict[str, Any]]:
                     "section": section_title,
                 })
         if passages:
+            try:
+                from pdf_processor import is_title_or_metadata_passage
+                filtered = [
+                    p for p in passages
+                    if not is_title_or_metadata_passage(p["text"], p.get("page"))
+                ]
+                if filtered:
+                    return filtered
+            except ImportError:
+                pass
             return passages
 
     # Fallback: split by double newlines or single paragraphs (honest None for unpaged raw text)
-    raw_paragraphs = [p.strip() for p in pdf_context.split("\n\n") if len(p.strip()) > 60]
+    raw_paragraphs = [p.strip() for p in pdf_context.split("\n\n") if len(p.strip()) > 20]
     if not raw_paragraphs and pdf_context.strip():
         raw_paragraphs = [pdf_context.strip()]
 
-    return [
+    result = [
         {"text": p, "page": None, "section": "General"}
         for p in raw_paragraphs if p
     ]
+    try:
+        from pdf_processor import is_title_or_metadata_passage
+        filtered = [p for p in result if not is_title_or_metadata_passage(p["text"], p.get("page"))]
+        if filtered:
+            return filtered
+    except ImportError:
+        pass
+    return result or [{"text": p, "page": None, "section": "General"} for p in raw_paragraphs if p]
 
 
 # ---------------------------------------------------------------------------
@@ -1329,6 +1442,7 @@ def generate_quiz_local(
     progress_callback: Optional[Any] = None,
     total_requested: Optional[int] = None,
     min_success_ratio: Optional[float] = None,
+    user_prompt: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     Generate a complete quiz batch via grounded local SFT inference.
@@ -1432,6 +1546,7 @@ def generate_quiz_local(
                 passage_text = passage_text[:1500]
             source_page = passage_obj.get("page")
             source_section = passage_obj.get("section", "General")
+            source_document = passage_obj.get("doc_name")
 
             mb_specs.append({
                 "context": passage_text,
@@ -1440,6 +1555,7 @@ def generate_quiz_local(
                 "difficulty": target_diff,
                 "bloom_level": bloom,
                 "avoid_questions": list(passage_questions.get(passage_index, [])) or None,
+                "pedagogical_instructions": user_prompt,
             })
             mb_meta.append({
                 "qtype": qtype,
@@ -1447,6 +1563,7 @@ def generate_quiz_local(
                 "passage_index": passage_index,
                 "source_page": source_page,
                 "source_section": source_section,
+                "source_document": source_document,
                 "item_overall_idx": item_overall_idx,
             })
 
@@ -1490,8 +1607,9 @@ def generate_quiz_local(
                 q, _, verdict = first_pass[o]
                 if agrees is False:
                     perf_metrics.incr("self_check_rejections")
-                    first_pass[o] = (None, "Verification failed: model_check_disagrees",
-                                     {"status": "rejected", "reasons": ["model_check_disagrees"]})
+                    q, _, verdict = first_pass[o]
+                    updated_verdict = dict(verdict or {}, status="unverified", reasons=(verdict.get("reasons", []) if verdict else []) + ["model_check_disagrees"], model_agrees=False)
+                    first_pass[o] = (q, None, updated_verdict)
                 else:
                     first_pass[o] = (q, None, dict(verdict or {}, model_agrees=agrees))
 
@@ -1561,6 +1679,7 @@ def generate_quiz_local(
                         tokenizer=tokenizer,
                         correction=correction_hint,
                         avoid_questions=list(passage_questions.get(meta["passage_index"], [])) or None,
+                        pedagogical_instructions=user_prompt,
                     )
 
                     if retry_q is not None:
@@ -1628,12 +1747,16 @@ def generate_quiz_local(
                 q_json["question_id"] = f"Q{item_overall_idx}"
                 q_json["source_page"] = source_page
                 q_json["source_section"] = source_section
+                q_json["source_document"] = meta.get("source_document")
                 q_json["source_passage_id"] = f"P{meta['passage_index'] + 1}"
                 if verdict and verdict.get("status"):
                     import answer_verifier
-                    q_json["verification_status"] = answer_verifier.combine_status(
-                        verdict["status"], verdict.get("model_agrees")
-                    )
+                    if verdict.get("model_agrees") is False:
+                        q_json["verification_status"] = "unverified"
+                    else:
+                        q_json["verification_status"] = answer_verifier.combine_status(
+                            verdict["status"], verdict.get("model_agrees")
+                        )
                     q_json["verification_notes"] = list(verdict.get("reasons") or [])
                     perf_metrics.incr(f"verification_status.{q_json['verification_status']}")
                 existing_texts.append(q_json["question"].strip())
@@ -1731,6 +1854,8 @@ def generate_quiz_local_batched(
     load_in_4bit: Optional[bool] = None,
     min_success_ratio: Optional[float] = None,
     exclude_questions: Optional[List[str]] = None,
+    user_prompt: Optional[str] = None,
+    enable_shortfall_recovery: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     Orchestrates multi-batch quiz generation using the local fine-tuned model.
@@ -1797,6 +1922,7 @@ def generate_quiz_local_batched(
             progress_callback=progress_callback,
             total_requested=target_count,
             min_success_ratio=min_success_ratio,
+            user_prompt=user_prompt,
         )
 
         planned_start_idx += b_count
@@ -1805,6 +1931,62 @@ def generate_quiz_local_batched(
             all_questions.extend(batch_quiz["questions"])
         if batch_err:
             batch_errors.append(f"Batch {b_idx} of {total_batches}: {batch_err}")
+
+    # ── Shortfall Recovery Loop (Part 4B) ───────────────────────────────────
+    # If accepted questions fell short of target_count, attempt up to 2 targeted top-up passes
+    if enable_shortfall_recovery:
+        recovery_attempts = 0
+        max_recovery = 2
+        while len(all_questions) < target_count and recovery_attempts < max_recovery:
+            recovery_attempts += 1
+            shortfall = target_count - len(all_questions)
+            rec_batch_size = min(shortfall, max_batch_size)
+
+            _safe_progress_callback(
+                progress_callback,
+                len(all_questions),
+                target_count,
+                f"Recovering shortfall: generating {shortfall} remaining question(s)...",
+                stage="recovery",
+                batch_num=total_batches + recovery_attempts,
+                total_batches=total_batches + max_recovery,
+                batch_count=rec_batch_size,
+            )
+
+            # Distribute shortfall across target types
+            rec_type_counts: Dict[str, int] = {}
+            if type_counts:
+                type_tallies: Dict[str, int] = {}
+                for q in all_questions:
+                    qt = q.get("question_type", "MCQ")
+                    type_tallies[qt] = type_tallies.get(qt, 0) + 1
+                for qt, wanted in type_counts.items():
+                    curr = type_tallies.get(qt, 0)
+                    if curr < wanted:
+                        rec_type_counts[qt] = min(wanted - curr, rec_batch_size)
+
+            rec_quiz, rec_err = generate_quiz_local(
+                pdf_context=pdf_context,
+                target_count=rec_batch_size,
+                target_topic=target_topic,
+                target_diff=target_diff,
+                target_types=target_types,
+                type_counts=rec_type_counts,
+                adapter_path=adapter_path,
+                existing_questions=prior + all_questions,
+                start_idx=len(all_questions) + 1,
+                load_in_4bit=load_in_4bit,
+                progress_callback=progress_callback,
+                total_requested=target_count,
+                min_success_ratio=0.0,
+                user_prompt=user_prompt,
+            )
+            if rec_quiz and rec_quiz.get("questions"):
+                all_questions.extend(rec_quiz["questions"])
+            else:
+                if rec_err:
+                    batch_errors.append(f"Recovery attempt {recovery_attempts}: {rec_err}")
+                break
 
     ratio = get_min_success_ratio(min_success_ratio)
     min_required = max(1, int(math.ceil(target_count * ratio)))

@@ -50,6 +50,24 @@ STATUS_LABELS = {
     "unverified": "⚠️ Answer key not automatically verified, so review it before relying on it",
 }
 
+UNSUPPORTED_AUTHOR_REGEX = re.compile(
+    r"\b(?:dr|prof|professor|doctor|author|lecturer|instructor|speaker)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+"
+    r"(?:recommend|recommended|recommends|choose|chose|chooses|advocate|advocated|advocates|state|stated|states|"
+    r"prefer|preferred|prefers|suggest|suggested|suggests|select|selected|selects|argue|argued|argues|"
+    r"believe|believed|believes|advise|advised|advises|guideline|opinion|advice|choice)\b|"
+    r"\b(?:why\s+did|why\s+does|what\s+does|which\s+does|how\s+does|did|according\s+to|what\s+reasons?\s+did)\s+"
+    r"(?:dr|prof|professor|doctor|author|lecturer|instructor|speaker)\.?(?:\s+|$)|"
+    r"\bwhy\s+(?:dr|prof|professor|doctor|author|lecturer|instructor)\.?\s+[A-Z][a-z]+",
+    re.IGNORECASE,
+)
+
+IRRELEVANT_FILE_FORMAT_REGEX = re.compile(
+    r"(?:^|[\s\"'\(])(?:\.pdf|\.docx|\.txt|\.pptx|\.xlsx|\.csv)\b|"
+    r"\b(?:file\s+extension|file\s+format|use\s+the\s+['\"]?\.?\w{3,4}['\"]?\s+extension)\b|"
+    r"\b(?:upload\s+(?:mechanics|pdf|document)|adobe\s+acrobat|pdf\s+(?:reader|viewer|software|metadata|structure))\b",
+    re.IGNORECASE,
+)
+
 EVIDENCE_MIN_RATIO = 0.85      # fuzzy match threshold for quoted evidence vs passage
 KEY_MIN_SUPPORT = 0.4          # minimum content-token support of the key in the evidence
 KEY_MIN_PASSAGE_SUPPORT = 0.5  # ...or in the whole passage
@@ -147,10 +165,58 @@ def verify_against_source(question: Dict[str, Any], passage: str) -> Dict[str, A
     key = str(question.get("correct_answer", "")).strip()
     evidence = str(question.get("evidence") or "").strip()
     explanation = str(question.get("explanation") or "")
+    q_text = str(question.get("question", "")).strip()
     reasons: List[str] = []
     checks: Dict[str, Optional[bool]] = {
         "answerable": None, "key_supported": None, "other_option_correct": None, "explanation_consistent": None,
     }
+
+    # Reject question format defects
+    if qtype == "True/False" and re.search(r"_{2,}", q_text):
+        reasons.append("invalid_true_false_format_blank")
+        return {"status": "rejected", "reasons": reasons, "checks": checks}
+
+    if qtype == "Short Answer" and re.search(
+        r"\b(?:summarize\s+(?:the\s+)?(?:main\s+point|first\s+page)|overview\s+of\s+(?:the\s+)?pdf)\b",
+        q_text,
+        re.IGNORECASE,
+    ):
+        reasons.append("generic_meta_instruction")
+        return {"status": "rejected", "reasons": reasons, "checks": checks}
+
+    # Reject passages that are too short or metadata stubs to support genuine grounding
+    try:
+        from pdf_processor import is_title_or_metadata_passage
+        is_stub = is_title_or_metadata_passage(passage)
+    except ImportError:
+        is_stub = len(passage.strip()) < 30 if passage else True
+
+    if not passage or not passage.strip() or len(passage.strip()) < 25 or is_stub:
+        reasons.append("passage_too_short_for_grounding")
+        return {"status": "rejected", "reasons": reasons, "checks": checks}
+
+    # Reject unsupported author attributions (invented recommendations, opinions, choices)
+    if UNSUPPORTED_AUTHOR_REGEX.search(q_text) or any(UNSUPPORTED_AUTHOR_REGEX.search(str(opt)) for opt in (options or {}).values()):
+        reasons.append("unsupported_author_attribution")
+        return {"status": "rejected", "reasons": reasons, "checks": checks}
+
+    # Reject irrelevant file format / software questions unless explicitly covered in passage
+    if IRRELEVANT_FILE_FORMAT_REGEX.search(q_text):
+        c_low = passage.lower()
+        has_fmt = any(t in c_low for t in [".pdf", ".docx", ".txt", "file extension", "adobe acrobat", "file format"])
+        if not has_fmt:
+            reasons.append("irrelevant_file_format_or_metadata")
+            return {"status": "rejected", "reasons": reasons, "checks": checks}
+
+    # Strict domain grounding check: reject complete hallucinations
+    key_text = options.get(key) if qtype == "MCQ" else (key if qtype == "Short Answer" else None)
+    if passage and len(passage.strip()) > 80:
+        q_sup = support(q_text, passage)
+        has_ev = len(_norm_tokens(evidence)) >= 4
+        k_sup = support(key_text, passage) if key_text is not None else 0.0
+        if q_sup < 0.12 and not has_ev and (key_text is None or k_sup < 0.12):
+            reasons.append("unsupported_by_source_document")
+            return {"status": "rejected", "reasons": reasons, "checks": checks}
 
     has_evidence = len(_norm_tokens(evidence)) >= 4
     if has_evidence:

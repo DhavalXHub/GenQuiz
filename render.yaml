@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: genquiz-academix-api
+    runtime: python
+    # Free tier works for interview demos because Academix re-uploads course PDFs from
+    # Cloudinary if an idle restart clears the ephemeral disk. Upgrade to starter + disk
+    # for persistent storage and always-on latency.
+    plan: free
+    region: oregon
+    buildCommand: pip install -r requirements-api.txt
+    startCommand: uvicorn backend.app.integration_main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/system/health
+    autoDeploy: false
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.9"
+      - key: DEFAULT_PROVIDER
+        value: groq
+      - key: GROQ_MODEL
+        value: qwen/qwen3.8-27b
+      - key: QUIZ_VERIFIER
+        value: "off"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GENQUIZ_SERVICE_TOKEN
+        sync: false
+      - key: MAX_UPLOAD_MB
+        value: "20"
+      - key: DATA_DIR
+        value: /tmp/genquiz-data
+      - key: UPLOADS_DIR
+        value: /tmp/genquiz-data/uploads
+      - key: DATABASE_URL
+        value: sqlite+aiosqlite:////tmp/genquiz-data/genquiz.db
