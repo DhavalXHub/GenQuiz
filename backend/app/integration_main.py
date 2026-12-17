@@ -92,17 +92,21 @@ CLOUD_PROVIDERS = {"groq", "openai"}
 def providers() -> Dict[str, Any]:
     """Report which providers can run, without exposing any secret material."""
     from llm_service import LLMService
+    from .services.quiz_service import get_dataset_manager
 
     out: Dict[str, Any] = {}
     for name in ("local", "groq", "openai", "demo"):
         try:
             svc = LLMService(provider=name)
-            ok = True if name == "demo" else bool(svc.has_active_credentials())
-            # LLMService falls back across cloud keys; report the strict provider match.
-            if name == "groq":
-                ok = bool(svc.groq_key)
-            if name == "openai":
-                ok = bool(svc.openai_key)
+            if name == "demo":
+                ok = bool(get_dataset_manager().has_records)
+            else:
+                ok = bool(svc.has_active_credentials())
+                # LLMService falls back across cloud keys; report the strict provider match.
+                if name == "groq":
+                    ok = bool(svc.groq_key)
+                if name == "openai":
+                    ok = bool(svc.openai_key)
             out[name] = {
                 "available": ok,
                 "cloud": name in CLOUD_PROVIDERS,

@@ -905,7 +905,13 @@ class QuizGenerator:
                 limit=3
             )
             example_ids = [ex["question_id"] for ex in few_shot_examples]
-            return self._generate_demo_quiz(parsed_params, example_ids, None, progress_callback=progress_callback)
+            return self._generate_demo_quiz(
+                parsed_params,
+                example_ids,
+                None,
+                progress_callback=progress_callback,
+                exclude_questions=exclude_questions,
+            )
 
         # If live mode requested but no API key configured (or no local adapter), raise clear error
         if not self.llm_service.has_active_credentials():
@@ -1657,10 +1663,12 @@ class QuizGenerator:
         example_ids: List[str],
         topic_warning: Optional[str] = None,
         progress_callback: Optional[Any] = None,
+        exclude_questions: Optional[List[str]] = None,
     ) -> GeneratedQuiz:
         """
-        Demo Mode: retrieves verified questions matching the requested topic and types
-        directly from genquiz_dataset.csv. Explicitly labeled as saved records.
+        Demo Mode: retrieves verified questions matching the requested topic, difficulty, and
+        types directly from genquiz_dataset.csv. Explicitly labeled as saved sample records,
+        never fabricates extra questions, and makes zero external LLM/API calls.
         """
         count = parsed_params["count"]
         types = parsed_params["question_types"]
@@ -1685,67 +1693,110 @@ class QuizGenerator:
                 "which is not packaged in this deployment. Use a live AI provider (e.g. groq)."
             )
 
-        # Find topic-matched records
-        topic_records = self.dataset_manager.get_topic_matching_records(topic)
+        base_df = self.dataset_manager.df.copy()
+        excluded_norm = {str(q).strip().lower() for q in (exclude_questions or []) if str(q).strip()}
+        if excluded_norm:
+            base_df = base_df[~base_df["question"].astype(str).str.strip().str.lower().isin(excluded_norm)]
+
+        allowed_types = list(types) if types else ["MCQ"]
+        if type_counts and len(type_counts) > 1:
+            allowed_types = list(dict.fromkeys(list(allowed_types) + list(type_counts.keys())))
+
+        generic_topics = {"", "all", "general", "general pdf content", "extracted pdf subject"}
+        is_specific_topic = str(topic or "").strip().lower() not in generic_topics
+
+        def _prioritize_difficulty(df_in: pd.DataFrame) -> Tuple[pd.DataFrame, int]:
+            if df_in.empty or not difficulty:
+                return df_in, len(df_in)
+            diff_target = str(difficulty).strip().lower()
+            exact_diff = df_in[df_in["difficulty"].astype(str).str.strip().str.lower() == diff_target]
+            other_diff = df_in[df_in["difficulty"].astype(str).str.strip().str.lower() != diff_target]
+            return pd.concat([exact_diff, other_diff]), len(exact_diff)
+
+        topic_matched_df = pd.DataFrame()
+        if is_specific_topic:
+            matched = self.dataset_manager.get_topic_matching_records(topic)
+            if not matched.empty:
+                topic_matched_df = base_df[base_df.index.isin(matched.index)]
+
         is_topic_fallback = False
-
-        if topic_records.empty:
-            # Topic has no records in our 50-item dataset
+        if is_specific_topic and topic_matched_df.empty:
             is_topic_fallback = True
-            available_records = self.dataset_manager.df.copy()
-            demo_note = (
-                f"ℹ️ DEMO MODE NOTICE: Our 50-item seed dataset has no saved questions matching '{topic}'. "
-                "Retrieved general Generative AI records to demonstrate assessment format."
-            )
+            candidate_df = base_df
+        elif is_specific_topic:
+            candidate_df = topic_matched_df
         else:
-            available_records = topic_records
-            demo_note = (
-                f"ℹ️ DEMO MODE ACTIVE: Retrieved {min(count, len(available_records))} verified saved questions "
-                f"matching topic '{topic}' directly from genquiz_dataset.csv. (No live API call was made)."
-            )
+            candidate_df = base_df
 
-        # Select questions respecting type_counts if specified (e.g. 3 MCQs, 2 Short Answer)
         selected_rows = []
-        if type_counts:
+        multi_type_requested = bool(type_counts and len([k for k, v in type_counts.items() if v > 0]) > 1)
+        exact_diff_matched_count = 0
+
+        if multi_type_requested:
+            ranked_candidates, exact_diff_matched_count = _prioritize_difficulty(candidate_df)
             for qtype, needed in type_counts.items():
-                matching_type = available_records[available_records["question_type"] == qtype]
+                if needed <= 0:
+                    continue
+                already_picked = pd.concat(selected_rows).index if selected_rows else pd.Index([])
+                pool = ranked_candidates[~ranked_candidates.index.isin(already_picked)]
+                matching_type = pool[pool["question_type"] == qtype]
                 if len(matching_type) >= needed:
                     selected_rows.append(matching_type.head(needed))
                 elif not matching_type.empty:
                     selected_rows.append(matching_type)
-                    # If short of questions, borrow from other question types within the same topic
                     shortage = needed - len(matching_type)
-                    alt_records = available_records[~available_records.index.isin(matching_type.index)]
+                    alt_records = pool[~pool.index.isin(matching_type.index)]
                     if not alt_records.empty:
                         selected_rows.append(alt_records.head(shortage))
-
-        if selected_rows:
-            sampled_df = pd.concat(selected_rows).drop_duplicates().head(count)
-            # If still under count, top-up with remaining records from the same topic
-            if len(sampled_df) < count:
-                remaining = available_records[~available_records.index.isin(sampled_df.index)]
-                if not remaining.empty:
-                    sampled_df = pd.concat([sampled_df, remaining.head(count - len(sampled_df))])
+            if selected_rows:
+                sampled_df = pd.concat(selected_rows).drop_duplicates().head(count)
+                if len(sampled_df) < count:
+                    remaining = ranked_candidates[~ranked_candidates.index.isin(sampled_df.index)]
+                    if not remaining.empty:
+                        sampled_df = pd.concat([sampled_df, remaining.head(count - len(sampled_df))])
+            else:
+                sampled_df = base_df.iloc[0:0]
         else:
-            # Filter by types if specified
-            if types:
-                type_filtered = available_records[available_records["question_type"].isin(types)]
-                if len(type_filtered) >= count:
-                    available_records = type_filtered
-                else:
-                    # Top-up with other records matching the requested type from the dataset
-                    type_topup = self.dataset_manager.df[
-                        self.dataset_manager.df["question_type"].isin(types) &
-                        ~self.dataset_manager.df.index.isin(type_filtered.index)
-                    ]
-                    available_records = pd.concat([type_filtered, type_topup])
-            if len(available_records) < count:
-                extra_all = self.dataset_manager.df[~self.dataset_manager.df.index.isin(available_records.index)]
-                available_records = pd.concat([available_records, extra_all])
-            sampled_df = available_records.head(count)
+            # Strict type discipline (e.g. MCQ-only): never mix Short Answer / True-False into MCQs.
+            type_scoped = candidate_df[candidate_df["question_type"].isin(allowed_types)]
+            ranked_scoped, exact_diff_matched_count = _prioritize_difficulty(type_scoped)
+            # When the user gave a specific topic that matched dataset records but has fewer than `count`
+            # items (e.g. 4 Transformer MCQs when 5 asked), also allow exact-difficulty check honestly:
+            # deliver what genuinely matches that topic instead of padding with unrelated subjects.
+            sampled_df = ranked_scoped.head(count)
+
+        delivered = len(sampled_df)
+        exact_diff_delivered = 0
+        if not sampled_df.empty and difficulty:
+            diff_target = str(difficulty).strip().lower()
+            exact_diff_delivered = int(
+                (sampled_df["difficulty"].astype(str).str.strip().str.lower() == diff_target).sum()
+            )
+
+        diff_relaxed_count = max(0, delivered - exact_diff_delivered) if difficulty else 0
+        shortfall = max(0, count - delivered)
+
+        if is_topic_fallback:
+            demo_note = (
+                f"ℹ️ DEMO MODE NOTICE: Our 50-item seed dataset has no saved questions matching '{topic}'. "
+                f"Retrieved {delivered} general Generative AI sample record(s) instead (zero API calls made)."
+            )
+        elif shortfall > 0:
+            scope = f"topic '{topic}' " if is_specific_topic else ""
+            demo_note = (
+                f"ℹ️ DEMO MODE PARTIAL DELIVERY: Found only {delivered} matching {', '.join(allowed_types)} "
+                f"sample record(s) for {scope}in genquiz_dataset.csv ({count} requested). "
+                "No unrelated or fabricated questions were added."
+            )
+        else:
+            scope = f"matching topic '{topic}' " if is_specific_topic else "from the seed dataset "
+            demo_note = (
+                f"ℹ️ DEMO MODE ACTIVE: Retrieved {delivered} verified sample question(s) {scope}"
+                "directly from genquiz_dataset.csv (no live AI/API call was made)."
+            )
 
         demo_questions: List[GeneratedQuestion] = []
-        for i, (_, row) in enumerate(sampled_df.iterrows(), 1):
+        for _, row in sampled_df.iterrows():
             qtype = str(row["question_type"])
             opts = None
             ans = str(row["correct_answer"]).strip()
@@ -1780,7 +1831,7 @@ class QuizGenerator:
         demo_slot_allocs = build_slot_allocations(
             target_count=count,
             type_counts=type_counts,
-            allowed_types=types,
+            allowed_types=allowed_types,
             topic=topic,
             difficulty=difficulty,
         )
@@ -1795,8 +1846,8 @@ class QuizGenerator:
         demo_spec = {
             "original_prompt": parsed_params.get("raw_prompt", ""),
             "requested_count": count,
-            "type_allocation": type_counts or {t: 0 for t in types},
-            "selected_question_types": types,
+            "type_allocation": type_counts or {t: 0 for t in allowed_types},
+            "selected_question_types": allowed_types,
             "difficulty": difficulty,
             "topic": topic,
             "provider": "DEMO",
@@ -1806,18 +1857,29 @@ class QuizGenerator:
 
         validation_notes = [
             f"Requested: {count} questions ({difficulty} difficulty)",
-            f"Delivered: {len(demo_questions)} verified questions from genquiz_dataset.csv",
-            "Mode: Offline Demo Mode (Zero external API calls made)"
+            f"Delivered: {len(demo_questions)} sample questions from genquiz_dataset.csv",
+            "Mode: Offline Demo Dataset (Zero external API calls made)"
         ]
+        if diff_relaxed_count > 0:
+            validation_notes.append(
+                f"Difficulty filter: {exact_diff_delivered} matched {difficulty}; "
+                f"included {diff_relaxed_count} from adjacent difficulties in the seed dataset."
+            )
+        if shortfall > 0:
+            validation_notes.append(
+                f"Insufficient matching dataset records: only {len(demo_questions)} available of {count} requested."
+            )
+        if is_topic_fallback:
+            validation_notes.append(f"Topic '{topic}' had no direct matches in the 50-item seed dataset; used general samples.")
         if topic_warning:
             validation_notes.append(f"Document Coverage: {topic_warning}")
 
         return GeneratedQuiz(
-            title=f"Demo Quiz — {topic if not is_topic_fallback else 'Generative AI'} (Saved Dataset Questions)",
+            title=f"Demo Quiz — {topic if not is_topic_fallback else 'Generative AI'} (Sample Dataset Questions)",
             topic=topic,
             difficulty=difficulty,
             questions=demo_questions,
-            source_grounding="Demo Mode: Loaded from verified genquiz_dataset.csv records",
+            source_grounding="Demo Mode: Loaded from verified genquiz_dataset.csv sample records (no LLM call)",
             dataset_example_ids=[row["question_id"] for _, row in sampled_df.iterrows()],
             is_demo_mode=True,
             generation_note=demo_note,
@@ -1830,6 +1892,7 @@ class QuizGenerator:
             duplicate_count=0,
             final_question_count=len(demo_questions),
             delivery_status="complete" if len(demo_questions) >= count else "partial",
+            delivery_reason=(demo_note if len(demo_questions) < count else None),
             can_continue=False,
             remaining_count=max(0, count - len(demo_questions)),
             assessment_spec=demo_spec,

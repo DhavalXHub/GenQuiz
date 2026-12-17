@@ -39,9 +39,8 @@ reports/
 # Local model archives
 *.zip
 
-# Local datasets, if they contain data you don't want public
+# Local backup dataset, if kept out of public history
 genquiz_dataset_original_backup.csv
-genquiz_dataset.csv
 
 # Runtime SQLite databases and WAL/SHM files (never commit)
 *.db
