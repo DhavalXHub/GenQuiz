@@ -724,13 +724,24 @@ class QuizGenerator:
             examples_str += f"Explanation: {ex['explanation']}\n"
             examples_str += f"Difficulty: {ex['difficulty']}\n"
 
+        if few_shot_examples:
+            example_constraint = (
+                "2. DATASET IN-CONTEXT EXAMPLES: The examples below illustrate the required formatting, clarity, and depth ONLY. "
+                "Do NOT copy example questions, answers, or explanations. Formulate brand new questions and correct answers based solely on the uploaded PDF.\n"
+            )
+            examples_block = f"\n\nREFERENCE EXAMPLES FROM GENQUIZ VERIFIED DATASET:\n{examples_str}\n"
+        else:
+            example_constraint = (
+                "2. DATASET IN-CONTEXT EXAMPLES: None supplied; follow the grounding rules and JSON schema strictly based solely on the uploaded PDF.\n"
+            )
+            examples_block = ""
+
         system_prompt = (
             "You are GenQuiz, an expert academic Generative AI quiz generation and assessment system.\n"
             "Your task is to create high-quality, pedagogically sound assessment questions.\n\n"
             "CRITICAL CONSTRAINTS:\n"
             "1. GROUNDING: All questions, answers, and explanations MUST be strictly grounded in the provided PDF excerpt. Do not fabricate facts.\n"
-            "2. DATASET IN-CONTEXT EXAMPLES: The examples below illustrate the required formatting, clarity, and depth ONLY. "
-            "Do NOT copy example questions, answers, or explanations. Formulate brand new questions and correct answers based solely on the uploaded PDF.\n"
+            f"{example_constraint}"
             "3. QUESTION-ANSWER COHERENCE: The correct_answer MUST specifically address the question asked. Never combine a question from the PDF with an answer from a different domain or example.\n"
             "4. PROVENANCE ATTRIBUTION: The context contains passage markers like '=== [Source: Document: Z | Page X | Section: Y] ===' or '=== [Source: Page X | Section: Y] ===' or '=== [Source: Section: Y] ==='. "
             "For each question, specify the exact 'source_document' (filename from the marker if present, or null), 'source_page' (integer or null if unpaged) and 'source_section' (string) matching the marker where the supporting evidence is located. "
@@ -760,8 +771,8 @@ class QuizGenerator:
             '      "evidence": "Exact sentence copied from the PDF excerpt that supports the correct answer"\n'
             '    }\n'
             '  ]\n'
-            "}\n\n"
-            f"REFERENCE EXAMPLES FROM GENQUIZ VERIFIED DATASET:\n{examples_str}\n"
+            "}"
+            f"{examples_block}"
         )
         return system_prompt
 
@@ -1666,6 +1677,12 @@ class QuizGenerator:
                 f"Retrieving {count} verified questions from seed dataset...",
                 stage="demo",
                 total_questions=count,
+            )
+
+        if self.dataset_manager.df is None or self.dataset_manager.df.empty:
+            raise ValueError(
+                "DEMO_DATASET_UNAVAILABLE: Demo mode requires 'genquiz_dataset.csv', "
+                "which is not packaged in this deployment. Use a live AI provider (e.g. groq)."
             )
 
         # Find topic-matched records

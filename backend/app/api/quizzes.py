@@ -156,7 +156,7 @@ async def generate_quiz(
         msg = str(exc)
         if "TopicMismatchError" in type(exc).__name__ or "topic mismatch" in msg.lower():
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
-        if "LORA_ADAPTER_NOT_FOUND" in msg or "NO_API_KEY" in msg:
+        if "LORA_ADAPTER_NOT_FOUND" in msg or "NO_API_KEY" in msg or "DEMO_DATASET_UNAVAILABLE" in msg:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

@@ -70,7 +70,9 @@ def get_dataset_manager() -> DatasetManager:
     global _DATASET_MANAGER
     if _DATASET_MANAGER is None:
         csv_file = str(settings.project_root / "genquiz_dataset.csv")
-        _DATASET_MANAGER = DatasetManager(csv_file)
+        # Live RAG/LLM generation only uses the CSV for optional few-shot formatting examples;
+        # cloud deployments (e.g. Render) omit the gitignored seed CSV, so degrade gracefully.
+        _DATASET_MANAGER = DatasetManager(csv_file, allow_missing=True)
     return _DATASET_MANAGER
 
 

@@ -10,11 +10,15 @@ Provides:
 - Validation report generator (exportable to Markdown/JSON)
 """
 
+import logging
 import os
 import re
 from typing import List, Dict, Any, Optional
 import pandas as pd
 from pydantic import BaseModel
+
+_logger = logging.getLogger(__name__)
+DEFAULT_DATASET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "genquiz_dataset.csv")
 
 VALID_QUESTION_TYPES = {"MCQ", "True/False", "Short Answer", "Fill in the Blank"}
 VALID_DIFFICULTIES = {"Easy", "Medium", "Hard"}
@@ -49,23 +53,45 @@ class DatasetRecord(BaseModel):
 class DatasetManager:
     """Manages loading, validation, filtering, and retrieval from genquiz_dataset.csv."""
 
-    def __init__(self, csv_path: str = "genquiz_dataset.csv"):
-        self.csv_path = csv_path
+    def __init__(self, csv_path: Optional[str] = None, allow_missing: bool = False):
+        self.csv_path = DEFAULT_DATASET_PATH if csv_path is None else str(csv_path)
+        self.allow_missing = bool(allow_missing)
+        self.is_available: bool = False
         self.df: Optional[pd.DataFrame] = None
         self.validation_report: Dict[str, Any] = {}
         self.load_dataset()
 
+    @property
+    def has_records(self) -> bool:
+        return self.df is not None and len(self.df) > 0
+
     def load_dataset(self) -> pd.DataFrame:
         """Safely load the CSV and perform initial structural check."""
         if not os.path.exists(self.csv_path):
-            raise FileNotFoundError(f"Dataset file '{self.csv_path}' not found.")
-        
+            if not self.allow_missing:
+                raise FileNotFoundError(f"Dataset file '{self.csv_path}' not found.")
+            _logger.warning(
+                "Optional seed dataset '%s' not found; continuing without few-shot examples "
+                "(live AI generation works normally; demo mode is unavailable).",
+                self.csv_path,
+            )
+            self.is_available = False
+            self.df = pd.DataFrame(columns=REQUIRED_COLUMNS)
+            self.validation_report = {
+                "total_records": 0,
+                "missing_file": True,
+                "missing_columns": [],
+                "is_valid": False,
+            }
+            return self.df
+
+        self.is_available = True
         self.df = pd.read_csv(self.csv_path)
         # Standardize empty strings / NaNs for option fields
         for col in ["option_a", "option_b", "option_c", "option_d", "subtopic", "context"]:
             if col in self.df.columns:
                 self.df[col] = self.df[col].fillna("")
-        
+
         self.validation_report = self.validate_dataset()
         return self.df
 
@@ -171,7 +197,7 @@ class DatasetManager:
         and 'Self-attention and multi-head attention').
         Does NOT return unrelated records like Diffusion models or GANs.
         """
-        if self.df is None or not topic_query:
+        if self.df is None or len(self.df) == 0 or not topic_query:
             return pd.DataFrame()
 
         clean_query = topic_query.strip().lower()
@@ -216,7 +242,7 @@ class DatasetManager:
         search_query: Optional[str] = None,
     ) -> pd.DataFrame:
         """Filter dataset records based on multiple criteria with robust topic matching."""
-        if self.df is None:
+        if self.df is None or len(self.df) == 0:
             return pd.DataFrame()
 
         filtered = self.df.copy()
