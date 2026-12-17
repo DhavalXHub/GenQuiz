@@ -42,3 +42,16 @@ reports/
 # Local datasets, if they contain data you don't want public
 genquiz_dataset_original_backup.csv
 genquiz_dataset.csv
+
+# Runtime SQLite databases and WAL/SHM files (never commit)
+*.db
+*.db-wal
+*.db-shm
+
+# Local uploaded PDFs and scratch outputs
+data/uploads/
+scratch/
+
+# PyTorch training/checkpoint binaries
+*.pt
+*.pth
